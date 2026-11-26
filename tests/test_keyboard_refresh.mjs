@@ -20,8 +20,10 @@ ok('常驻键盘 14 项且无重复', (() => {
   const texts = [...kbBody.matchAll(/text: '([^']+)'/g)].map((m) => m[1]);
   return texts.length === 14 && new Set(texts).size === texts.length;
 })());
-const menuRe = src.match(/const MENU_TEXT_RE = \/(.+?)\/;/);
-ok('键盘文字与菜单正则一致：延迟测试可被识别', !!menuRe && menuRe[1].includes('延迟测试'));
+// 命令表（2026-11-26 起）是别名的唯一来源，MENU_TEXT_RE 由它生成，不再手写正则。
+const cmdBlock = src.slice(src.indexOf('const COMMANDS = ['), src.indexOf('const CMD_ALIASES'));
+const aliases = [...cmdBlock.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+ok('键盘文字与菜单别名一致：延迟测试可被识别', aliases.includes('延迟测试'));
 
 // 刷新机制
 ok('存在键盘刷新提示常量', /const KB_REFRESH_TEXT = /.test(src));

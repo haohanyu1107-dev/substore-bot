@@ -1301,22 +1301,33 @@ function makeName(cid, url) {
 // ────────── 订阅体检（过期/失效/耗尽/占位识别） ──────────
 // 机场常用"占位节点"广播状态（如「下载次数已用尽，请重新领取」，或 server 指向
 // 127.0.0.1）。这类订阅客户端导入后不可用，但流量头可能是 0，必须靠内容特征识别。
-const PLACEHOLDER_NAME_RE = /下载次数|重新领取|请续费|已到期|已过期|流量.*(用完|用尽)|用完|用尽|请购买|已失效|设备数|超限|试用|维护中|停机|恢复使用|余额不足|套餐.*(到期|过期)|公告|距离下次重置|剩余流量[：:]|^到期[：:]|^官网[：:]|^订阅[：:]|^通知[：:]/i;
-const PLACEHOLDER_STRONG_RE = /下载次数已用尽|重新领取|请续费|订阅已失效|流量已用尽|套餐已到期/;
-function isFakeNode(n) {
-  const nm = cleanName(n?.name || '');
-  const sv = String(n?.server || '');
-  if (/^(127\.0\.0\.1|0\.0\.0\.0|localhost|::1)$/i.test(sv)) return true;
-  return PLACEHOLDER_NAME_RE.test(nm);
+// ────────── 节点分类（唯一入口，2026-11-26 统一） ──────────
+// 历史问题：探测页、失效清单、体检、配置构建各写一套正则，四份规则两两不等价，
+// 同一条订阅在「探测」与「失效清单」里节点数会对不上。现在只有 classifyNode 一处判定：
+//   banner      = 本地/垃圾域名，或「名: 值」形式的公告横幅（到期:… / 剩余:… / 官网:…）
+//   placeholder = 状态文案节点（下载次数已用尽 / 加入频道 / 维护中 …）
+//   real        = 其它
+// isBannerNode 只认 banner（探测用，避免误删「试用」这类可能是真节点的名字）；
+// isFakeNode / isBannerForDead 认 banner + placeholder（体检、失效清单、构建过滤）。
+const NODE_LOCAL_SERVER_RX = /^(127\.0\.0\.1|0\.0\.0\.0|localhost|::1|baidu\.com|360\.com|4399\.com|example\.com|notice\.invalid|invalid)$/i;
+const NODE_BANNER_NAME_RX = /(?:^|[|;；·\-–—]\s*)(?:到期|剩余流量|剩余|总流量|官网|公告|通知|订阅|套餐|购买|续费|重置|Expire|Traffic)\s*[:：]/i;
+const NODE_PLACEHOLDER_NAME_RX = /下载次数|重新领取|请续费|已到期|已过期|流量.*(用完|用尽)|用完|用尽|请购买|已失效|设备数|超限|试用|维护中|停机|恢复使用|余额不足|套餐.*(到期|过期)|公告|距离下次重置|剩余流量[：:]|^到期[：:]|^官网[：:]|^订阅[：:]|^通知[：:]|加入频道|加入群聊|客服/i;
+const NODE_PLACEHOLDER_STRONG_RX = /下载次数已用尽|重新领取|请续费|订阅已失效|流量已用尽|套餐已到期/;
+
+function classifyNode(node) {
+  const nm = cleanName(node?.name || '');
+  const sv = String(node?.server || '').trim();
+  if (NODE_LOCAL_SERVER_RX.test(sv)) return 'banner';
+  if (NODE_BANNER_NAME_RX.test(nm)) return 'banner';
+  if (NODE_PLACEHOLDER_NAME_RX.test(nm)) return 'placeholder';
+  return 'real';
 }
-// 探测专用：只剔除「公告/信息横幅」节点（到期:… 剩余:… 官网:… 通知:…）。
-// 不能直接用 isFakeNode：它包含「试用/公告」这类宽词，会误删真实节点。
-const BANNER_NAME_RX = /(?:^|[|;；·\-–—]\s*)(?:到期|剩余流量|剩余|总流量|官网|公告|通知|订阅|套餐|购买|续费|重置|Expire|Traffic)\s*[:：]/i;
-function isBannerNode(n) {
-  const sv = String(n?.server || '');
-  if (/^(127\.0\.0\.1|0\.0\.0\.0|localhost|::1)$/i.test(sv)) return true;
-  return BANNER_NAME_RX.test(cleanName(n?.name || ''));
-}
+function isBannerNode(n) { return classifyNode(n) === 'banner'; }
+function isFakeNode(n) { return classifyNode(n) !== 'real'; }
+// 兼容旧名（调用点较多，逐步收敛时无需一次性改完）
+const PLACEHOLDER_NAME_RE = NODE_PLACEHOLDER_NAME_RX;
+const PLACEHOLDER_STRONG_RE = NODE_PLACEHOLDER_STRONG_RX;
+const BANNER_NAME_RX = NODE_BANNER_NAME_RX;
 // 整条订阅是否"全为占位内容"；命中返回原因文案，否则返回空串
 function placeholderInfo(flow) {
   const raw = String(flow?.raw || '');
@@ -6081,9 +6092,8 @@ const PROXY_SECTION_TARGETS = {
 // 机场常把「到期时间」「剩余流量」这类信息伪装成节点塞进订阅。
 // 它们不是真节点（server 通常是机场官网域名，端口 80），
 // 留在配置里会：① 污染地区分组 ② 被测速组当真节点拖慢速度 ③ 某些客户端导入报错。
-const PLACEHOLDER_RX = /(剩余流量|到期时间|套餐|官网|订阅地址|过期时间|重置|流量重置|Expire|Traffic|官方网站|购买|续费|到期\s*[:：]|剩余\s*[:：])/i;
 function isPlaceholderNode(name) {
-  return PLACEHOLDER_RX.test(String(name || ''));
+  return classifyNode({ name }) !== 'real';
 }
 
 function parseNodeLines(text, target) {
@@ -9049,7 +9059,49 @@ function menuTextNorm(s) {
 }
 // 已知底部键盘入口集合。用于「等待输入」状态下放行按钮消息，否则按钮文字会被当成
 // 值解析（设到期到一半点「订阅列表」→「格式不对」且等待状态被吞，2026-09-27 修复）。
-const MENU_TEXT_RE = /^(订阅列表|列表|主菜单|菜单|开始|临期列表|临期提醒|临期|到期|聚合链接|聚合订阅|聚合|更新订阅|刷新流量|刷新|更新所有|自建合集|合集|单节点合集|去广告|广告过滤|adblock|订阅安全|防盗用|安全|lock|授权管理|授权|用户管理|白名单|撤销删除|回收站|恢复删除|分流规则|分流|规则分流|routing|格式列表|格式|全部格式|延迟测试|节点延迟测试|延迟测试|重置令牌|订阅筛选|帮助|帮助菜单|使用帮助)$/;
+// ────────── 命令表（唯一事实源，2026-11-26） ──────────
+// 背景：命令面曾经散在四处——MAIN_KEYBOARD 的按钮文案、MENU_TEXT_RE 的 45 个别名、
+// setMyCommands 的 36 条命令、compat_node.mjs 的 COMPAT.register。四处各改各的，
+// 于是出现「按钮在、命令不在」「别名重复两遍」「命令没实现但菜单里能点」这类漂移。
+// 现在：COMMANDS 一处定义 cmd/描述/别名，MENU_TEXT_RE 与 setMyCommands 都由它生成；
+// 启动时再校验 MAIN_KEYBOARD 每个按钮都能被 MENU_TEXT_RE 命中，漂移会打到日志里。
+const COMMANDS = [
+  { cmd: 'start',    desc: '🏠 开始使用 / 显示主菜单',        alias: ['开始', '主菜单', '菜单'] },
+  { cmd: 'list',     desc: '📋 订阅列表（流量/到期）',        alias: ['订阅列表', '列表'] },
+  { cmd: 'soon',     desc: '⏰ 临期订阅提醒',                  alias: ['临期列表', '临期提醒', '临期', '到期'] },
+  { cmd: 'agg',      desc: '🔗 聚合订阅链接',                  alias: ['聚合链接', '聚合订阅', '聚合'] },
+  { cmd: 'r',        desc: '🔄 刷新流量',                      alias: ['更新订阅', '刷新流量', '刷新', '更新所有'] },
+  { cmd: 'nodes',    desc: '📦 单节点合集',                    alias: ['自建合集', '合集', '单节点合集'] },
+  { cmd: 'ad',       desc: '🛡 去广告（lite/full/off）',        alias: ['去广告', '广告过滤', 'adblock'] },
+  { cmd: 'lock',     desc: '🔐 订阅防盗用',                    alias: ['订阅安全', '防盗用', '安全', 'lock'] },
+  { cmd: 'auth',     desc: '👥 授权管理（谁能用这个 bot）',      alias: ['授权管理', '授权', '用户管理', '白名单'] },
+  { cmd: 'undo',     desc: '♻️ 撤销删除（回收站）',             alias: ['撤销删除', '回收站', '恢复删除'] },
+  { cmd: 'route',    desc: '🚦 分流规则开关',                  alias: ['分流规则', '分流', '规则分流', 'routing'] },
+  { cmd: 'formats',  desc: '🧩 全部可用格式',                  alias: ['格式列表', '格式', '全部格式'] },
+  { cmd: 'speed',    desc: '📶 延迟测试',                      alias: ['延迟测试', '节点延迟测试'] },
+  { cmd: 'token',    desc: '🔑 重置访问令牌',                  alias: ['重置令牌'] },
+  { cmd: 'rule',     desc: '⚙️ 订阅筛选与分流规则',            alias: ['订阅筛选'] },
+  { cmd: 'help',     desc: '❓ 使用帮助',                      alias: ['帮助', '帮助菜单', '使用帮助'] },
+];
+const CMD_ALIASES = COMMANDS.flatMap((c) => c.alias || []);
+const MENU_TEXT_RE = new RegExp(`^(${CMD_ALIASES.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`);
+// 同一别名只能属于一个命令，否则 dispatch 顺序决定行为、改一处必踩另一处。
+function checkCommandTable() {
+  const seen = new Map();
+  for (const c of COMMANDS) {
+    if (seen.has(c.cmd)) console.error(`命令表: /${c.cmd} 重复定义`);
+    seen.set(c.cmd, c);
+    for (const a of c.alias || []) {
+      const prev = seen.get(`#${a}`);
+      if (prev) console.error(`命令表: 别名「${a}」同时属于 /${prev.cmd} 和 /${c.cmd}`);
+      seen.set(`#${a}`, c);
+    }
+  }
+  const labels = (MAIN_KEYBOARD.keyboard || []).flat().map((b) => menuTextNorm(b.text || ''));
+  const dead = labels.filter((l) => l && !MENU_TEXT_RE.test(l));
+  if (dead.length) console.error(`命令表: 键盘按钮没有对应命令 → ${dead.join(' / ')}`);
+  return { commands: COMMANDS.length, aliases: CMD_ALIASES.length, deadButtons: dead };
+}
 
 async function handleMessage(msg) {
   const cid = msg.chat?.id;
@@ -13080,13 +13132,10 @@ const DEADNODES_TTL = 30 * 60 * 1000;
 const DEADNODES_CACHE = new Map();
 
 // 跨订阅合并后 dialer-proxy 的引用会指错（同名节点属于别的订阅），直接剥掉
-const DEAD_BANNER_SERVER_RX = /^(127\.0\.0\.1|0\.0\.0\.0|localhost|::1|baidu\.com|360\.com|4399\.com|example\.com|notice\.invalid|invalid)$/i;
-const DEAD_BANNER_NAME_RX = /订阅已失效|请重新获取|加入频道|加入群聊|请续费|已到期|已过期|剩余流量|重置\s*[:：]|到期\s*[:：]|官网\s*[:：]|^通知|公告|试用|维护中|停机|客服|距离下次重置/i;
-// 机场常在订阅里塞公告节点（到期/流量/加入频道），它们天然测不通，不该算失效节点
+// 机场常在订阅里塞公告节点（到期/流量/加入频道），它们天然测不通，不该算失效节点。
+// 判定统一走 classifyNode（见前文），不再单独维护一套正则。
 function isBannerForDead(name, server) {
-  const sv = String(server || '').trim();
-  if (DEAD_BANNER_SERVER_RX.test(sv)) return true;
-  return DEAD_BANNER_NAME_RX.test(String(name || ''));
+  return classifyNode({ name, server }) !== 'real';
 }
 
 function stripDialerProxy(t) {
@@ -15163,7 +15212,7 @@ function releaseInstanceLock() {
   lockHeld = false;
 }
 
-export { fetchTg as fetchTgEx, hydrateRaw as hydrateRawEx, forceFlushEx, netErrCode, isIdempotentTgMethod, healthPayload as healthPayloadEx, persistLazy as persistLazyEx, flushDb as flushDbEx, dbStats, parseNodes as parseNodesEx, uriFromNode as uriFromNodeEx, fetchUrisForSub as fetchUrisForSubEx, dropSub as dropSubEx, addSingleNodes as addSingleNodesEx, bundleOf as bundleOfEx, persist as persistEx, isFakeUri as isFakeUriEx, uriKey as uriKeyEx, flowRewriteName, dedupeClashProxies, clashItems, parseClashProxyList, yamlLineKV, yamlFlowMap, decodeYamlScalar, addSub, persist, setSubs, speedCache, subsOf, trashOf, applyExcludes, applyExcludesToClashText, collectEntryNodes, liveNodeCount, cnSubmit, cnShowResult, cnExportAlive, cnResultFor, cnSaveResult, cnAliveEntries, cnPollResults, cnBuildJob, cnResultToSpeed, cnAvailable, cnConsumerOnline, parseFlowInput, parseExpireInput, parseSizeToGb, parseJsonMeta, parseJsonConfig, importLocal, listParts, MANUAL_UNLIMITED, MANUAL_NEVER, effTotal, effUsed, effExpire, effUnlimited, effExpireNever, manualBadge, expireText, flowText, subStats as subStatsFn, detectStrictProtocols, PROTO_CLIENTS, isEmptyProxyConfig, sanitizePrivateTypes, CLASH_TARGETS, PROXY_SECTION_TARGETS, formatResponseMeta, bodyToUris, TARGETS, TARGET_KEYS, FORMAT_GROUPS, formatsText, upstreamText, adPanelText, adRuleUrl, injectAdRules, adModeOf, setAdMode, injectAntiAd, antiAdRuleUrl, antiAdSupported, ANTIAD_FILES, ghCdn, parseNodeLines, completeProxyConfig, isClashBody, clashProxyNames, completeClashConfig, INVIS, isBetterTitle, parseTitleFromDisposition, flowLine, normSubUrl, handleCallback, handleMessage, handleDocument, handleUpdate, DB, httpRequest, bindCode, resolveCode, dlLink, renderPickPage, parseNodes, fetchFlow, mergeFlowMetadata, refreshFlowEntry, autoFlowRefresh, rawNodeFallback, buildFromSourceNodes, legacyProxyLinesFromNodes, singboxOutboundFromNode, isInvalid, renderInfoPage, renderNodeFragment, pageShell, INFO_CSS, parseTitleHeader, subTitle, regionOf, nodeChips, normTls, REGION_FLAG, listHead, listPayload, listPages, soonText, subStatus, bar, daysLeft, consolidateSmall, SMALL_LIMIT, BUNDLE_TITLE, bundleOf, countNodes, subHealth, placeholderInfo, isFakeUri, pruneBundleFakeNodes, autoHealthCheck, helpText, menuText, speedTestEntry, runSpeedFlow, speedReportPayload, exportAliveSub, cleanDeadBundle, deleteDeadNodes, deleteDeadConfirm, speedDeadList, extractProxiesSection, splitProxyEntries, renameProxyEntry, mihomoAvailable, speedResultOf, persistSpeedResult, listPagePayload, refreshConfirmPayload, healthGroups, failedDetailText, healthStatsLine, healthPanelPayload, deletableGroups, presentExitProbe, exitProbeCalc, exitProbeMessages, exitProbeWebMessage, probePageHtml, rememberProbePage, exitProbeRichHtml, sendProbeRich, healthBadge, padCell, filterPanelPayload, mapPool, bundlePanelText, speedPickerText, MAIN_KEYBOARD, normTarget, deepLink, routePanelText, injectRouteRules, routeModeOf, setRouteMode, routeRuleUrl, routeUpstreamUrl, routeSupported, ROUTE_GROUPS, ROUTE_ORDER, ROUTE_PROXY, ROUTE_GROUP_NAMES, routeInjectClash, routeInjectSingbox, routeInjectLegacy, routeKindOf, completeSingboxConfig, groupByRegion, buildRegionGroups, REGION_CN, AI_BLOCKED_REGIONS, REGION_GROUP_MIN, guardPanelText, guardSubRequest, isKnownClientUa, ipLockOf, setIpLock, accessLogOf, logAccess, clientIp, rateLimited, CLIENT_UA_HINTS, RATE_MAX, anytlsModeOf, setAnytlsMode, filterAnytls, isAnytlsNode, clashYamlFromNodes, isAdmin, isApproved, authPanelText, authPanelMarkup, authGateText, authGateMarkup, authPendingList, authPendingOf, authApprovedList, handleAuthCallback, authStore, ADMIN_IDS, notifyAdmins, notifyUser, allowed, authNameOf, whoLine, liveSubNames, reconcileUserSubs, ensureEntryBacking, withListBack, nodeFilterKeywords, nameHitKw, uriHitKw, filterSubBundle, errorEvidenceKindOf, noticeSuffixOf, noticeLineOf,
+export { COMMANDS, MENU_TEXT_RE, checkCommandTable, classifyNode, fetchTg as fetchTgEx, hydrateRaw as hydrateRawEx, forceFlushEx, netErrCode, isIdempotentTgMethod, healthPayload as healthPayloadEx, persistLazy as persistLazyEx, flushDb as flushDbEx, dbStats, parseNodes as parseNodesEx, uriFromNode as uriFromNodeEx, fetchUrisForSub as fetchUrisForSubEx, dropSub as dropSubEx, addSingleNodes as addSingleNodesEx, bundleOf as bundleOfEx, persist as persistEx, isFakeUri as isFakeUriEx, uriKey as uriKeyEx, flowRewriteName, dedupeClashProxies, clashItems, parseClashProxyList, yamlLineKV, yamlFlowMap, decodeYamlScalar, addSub, persist, setSubs, speedCache, subsOf, trashOf, applyExcludes, applyExcludesToClashText, collectEntryNodes, liveNodeCount, cnSubmit, cnShowResult, cnExportAlive, cnResultFor, cnSaveResult, cnAliveEntries, cnPollResults, cnBuildJob, cnResultToSpeed, cnAvailable, cnConsumerOnline, parseFlowInput, parseExpireInput, parseSizeToGb, parseJsonMeta, parseJsonConfig, importLocal, listParts, MANUAL_UNLIMITED, MANUAL_NEVER, effTotal, effUsed, effExpire, effUnlimited, effExpireNever, manualBadge, expireText, flowText, subStats as subStatsFn, detectStrictProtocols, PROTO_CLIENTS, isEmptyProxyConfig, sanitizePrivateTypes, CLASH_TARGETS, PROXY_SECTION_TARGETS, formatResponseMeta, bodyToUris, TARGETS, TARGET_KEYS, FORMAT_GROUPS, formatsText, upstreamText, adPanelText, adRuleUrl, injectAdRules, adModeOf, setAdMode, injectAntiAd, antiAdRuleUrl, antiAdSupported, ANTIAD_FILES, ghCdn, parseNodeLines, completeProxyConfig, isClashBody, clashProxyNames, completeClashConfig, INVIS, isBetterTitle, parseTitleFromDisposition, flowLine, normSubUrl, handleCallback, handleMessage, handleDocument, handleUpdate, DB, httpRequest, bindCode, resolveCode, dlLink, renderPickPage, parseNodes, fetchFlow, mergeFlowMetadata, refreshFlowEntry, autoFlowRefresh, rawNodeFallback, buildFromSourceNodes, legacyProxyLinesFromNodes, singboxOutboundFromNode, isInvalid, renderInfoPage, renderNodeFragment, pageShell, INFO_CSS, parseTitleHeader, subTitle, regionOf, nodeChips, normTls, REGION_FLAG, listHead, listPayload, listPages, soonText, subStatus, bar, daysLeft, consolidateSmall, SMALL_LIMIT, BUNDLE_TITLE, bundleOf, countNodes, subHealth, placeholderInfo, isFakeUri, pruneBundleFakeNodes, autoHealthCheck, helpText, menuText, speedTestEntry, runSpeedFlow, speedReportPayload, exportAliveSub, cleanDeadBundle, deleteDeadNodes, deleteDeadConfirm, speedDeadList, extractProxiesSection, splitProxyEntries, renameProxyEntry, mihomoAvailable, speedResultOf, persistSpeedResult, listPagePayload, refreshConfirmPayload, healthGroups, failedDetailText, healthStatsLine, healthPanelPayload, deletableGroups, presentExitProbe, exitProbeCalc, exitProbeMessages, exitProbeWebMessage, probePageHtml, rememberProbePage, exitProbeRichHtml, sendProbeRich, healthBadge, padCell, filterPanelPayload, mapPool, bundlePanelText, speedPickerText, MAIN_KEYBOARD, normTarget, deepLink, routePanelText, injectRouteRules, routeModeOf, setRouteMode, routeRuleUrl, routeUpstreamUrl, routeSupported, ROUTE_GROUPS, ROUTE_ORDER, ROUTE_PROXY, ROUTE_GROUP_NAMES, routeInjectClash, routeInjectSingbox, routeInjectLegacy, routeKindOf, completeSingboxConfig, groupByRegion, buildRegionGroups, REGION_CN, AI_BLOCKED_REGIONS, REGION_GROUP_MIN, guardPanelText, guardSubRequest, isKnownClientUa, ipLockOf, setIpLock, accessLogOf, logAccess, clientIp, rateLimited, CLIENT_UA_HINTS, RATE_MAX, anytlsModeOf, setAnytlsMode, filterAnytls, isAnytlsNode, clashYamlFromNodes, isAdmin, isApproved, authPanelText, authPanelMarkup, authGateText, authGateMarkup, authPendingList, authPendingOf, authApprovedList, handleAuthCallback, authStore, ADMIN_IDS, notifyAdmins, notifyUser, allowed, authNameOf, whoLine, liveSubNames, reconcileUserSubs, ensureEntryBacking, withListBack, nodeFilterKeywords, nameHitKw, uriHitKw, filterSubBundle, errorEvidenceKindOf, noticeSuffixOf, noticeLineOf,
 validateSubscriptionUrl, changeSubUrlSync, tryChangeSubUrl, remoteRegPayload, restoreSubInStore };
 
 if (!process.env.BOT_TEST && !NO_START) {
@@ -15201,48 +15250,12 @@ if (!process.env.BOT_TEST && !NO_START) {
     }, 4000);
     } catch (e) { console.error('getMe:', e.message); process.exit(1); }
     // 注册 ☰ 命令菜单（Telegram 原生命令列表，输入 / 或点 ☰ 即可查看用法）
+    checkCommandTable();
     await tgCall('setChatMenuButton', { menu_button: { type: 'commands' } });
     await tgCall('setMyCommands', {
       scope: { type: 'all_private_chats' },
-      // 按使用频率排序：查看 → 取链接 → 管理
-      commands: [
-        { command: 'start', description: '🏠 开始使用 / 显示主菜单' },
-        { command: 'list', description: '📋 订阅列表（流量/到期）' },
-        { command: 'panel', description: '🌿 打开订阅面板' },
-        { command: 'soon', description: '⏰ 临期订阅提醒' },
-        { command: 'nodes', description: '📦 单节点合集' },
-        { command: 'agg', description: '🔗 聚合订阅链接' },
-        { command: 'share', description: '📤 单个订阅取链接' },
-        { command: 'speed', description: '📶 延迟测试' },
-        { command: 'probe', description: '🔍 查入口/出口（直连/中转/CDN）' },
-        { command: 'short', description: '✂️ 生成短链' },
-        { command: 'r', description: '🔄 刷新流量' },
-        { command: 'rename', description: '✏️ 重命名订阅' },
-        { command: 'del', description: '🗑 删除订阅' },
-        { command: 'undo', description: '♻️ 撤销删除（回收站）' },
-        { command: 'delnode', description: '✂️ 移除合集内节点' },
-  { command: 'path', description: '🧭 路径映射（按关键词改节点名）' },
-  { command: 'pshare', description: '🔒 私密分享（限次领取）' },
-        { command: 'merge', description: '🧩 整合小订阅' },
-        { command: 'lock', description: '🔐 订阅防盗用' },
-        { command: 'auth', description: '👥 授权管理（谁能用这个 bot）' },
-        { command: 'route', description: '🚦 分流规则开关' },
-        { command: 'ad', description: '🛡 去广告（lite/full/off）' },
-        { command: 'menu', description: '🤖 主菜单' },
-        { command: 'help', description: '❓ 使用帮助' },
-        { command: 'formats', description: '🧩 全部可用格式' },
-        { command: 'sort', description: '🔀 列表排序（默认/流量/到期/名称）' },
-        { command: 'find', description: '🔍 搜索订阅（名称/链接关键词）' },
-        { command: 'auto', description: '🔄 自动刷新开关与间隔' },
-        { command: 'expire', description: '⏰ 临期订阅（同 /soon）' },
-        { command: 'renumber', description: '🔢 重排订阅编号' },
-        { command: 'temp', description: '🧩 临时节点（合集）' },
-        { command: 'export', description: '📦 导出订阅配置' },
-        { command: 'token', description: '🔑 重置访问令牌' },
-        { command: 'rule', description: '⚙️ 订阅筛选与分流规则' },
-        { command: 'collect', description: '📦 单节点合集面板' },
-        { command: 'deadnodes', description: '🩺 失效节点清单（节点级体检）' },
-      ],
+      // 命令表是唯一事实源（见 COMMANDS）：这里不再手抄一遍，避免菜单与实现漂移。
+      commands: COMMANDS.map((c) => ({ command: c.cmd, description: c.desc })),
     });
     poll();
   })();
