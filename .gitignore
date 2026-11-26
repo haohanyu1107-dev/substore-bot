@@ -1,0 +1,10 @@
+*.bak-*
+*.bak
+versions/
+bot-data.json
+bot-data.json.*
+raw/
+tests/.test-tmp/
+src/
+node_modules/
+*.log
