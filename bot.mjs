@@ -229,6 +229,7 @@ const DEFAULT_FMT = 'ClashMeta';
 
 // ────────── KV: 内存 Map + 落盘 JSON ──────────
 import dns from 'node:dns';
+import net from 'node:net';
 // 本机 IPv6 只有默认路由、实际不可达（实测 connect 1.5ms 即失败）。
 // Node 17+ 默认 verbatim，AAAA 在前会让每次新连接先撞一次死路。
 dns.setDefaultResultOrder(process.env.DNS_ORDER || 'ipv4first');
@@ -797,18 +798,181 @@ function agoText(ts) {
   return `${Math.floor(h / 24)} 天前`;
 }
 
+// ─────────── 受控抓取（2026-11-27 P1#7）───────────
+// Python 侧 convert._fetch_subscription_once 早就有三道防线：逐跳 _guard_url、
+// 6 跳上限、12MB 流式上限。Node 侧此前完全是裸 fetch（redirect:'follow' +
+// r.text() 无上限），两端漂移 —— 有权限的订阅提交者只要交一条自己的地址，
+// 就能让 bot 去打内网、或用一个超大响应把内存和事件循环拖死。
+// 这里补上同一套约束，常量与 Python 对齐。
+const FETCH_MAX_BYTES = 12 * 1024 * 1024;
+const FETCH_MAX_HOPS = 6;
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+// 本机 mihomo 的 fake-ip 段：系统解析拿到这个网段是常态，它不指向真实内网。
+// 与 Python _addr_blocked 同策略 —— 不因此判内网，而是改用 DoH 复核真实地址。
+const FAKE_IP_RE = /^198\.1[89]\./;
+
+function ipIsBlocked(raw) {
+  const s = String(raw || '').trim().replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
+  if (!s) return false;
+  if (s === '::1' || s === '::') return true;
+  if (s.startsWith('::ffff:')) return ipIsBlocked(s.slice(7));
+  if (/^fe[89ab]/.test(s)) return true;              // fe80::/10 链路本地
+  if (/^f[cd]/.test(s)) return true;                 // fc00::/7 唯一本地
+  const m = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]), b = Number(m[2]);
+  if (FAKE_IP_RE.test(s)) return false;              // fake-ip 不判内网
+  if (a === 0 || a === 127 || a === 10) return true;
+  if (a === 169 && b === 254) return true;           // 链路本地
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true;                         // 组播/保留
+  return false;
+}
+
+// 主机名 → IP 列表。系统解析优先（快）；只拿到 fake-ip 时用 DoH 复核真实地址，
+// 否则「域名指向 127.0.0.1」这类 DNS 重绑定就能绕过字面量检查。
+const GUARD_DNS_TTL = 5 * 60 * 1000;
+const guardDnsCache = new Map();
+async function guardResolveHost(host) {
+  const hit = guardDnsCache.get(host);
+  if (hit && Date.now() - hit.ts < GUARD_DNS_TTL) return hit.ips;
+  let ips = [];
+  try {
+    const got = await dns.promises.lookup(host, { all: true });
+    ips = got.map((x) => x.address);
+  } catch { ips = []; }
+  const fakeOnly = ips.length > 0 && ips.every((ip) => FAKE_IP_RE.test(String(ip)));
+  if (!ips.length || fakeOnly) {
+    try {
+      const doh = await dohResolve(host, 'A');
+      if (doh && Array.isArray(doh.ips) && doh.ips.length) ips = doh.ips;
+    } catch { /* DoH 全挂：保留系统解析结果 */ }
+  }
+  if (guardDnsCache.size > 500) guardDnsCache.clear();
+  guardDnsCache.set(host, { ts: Date.now(), ips });
+  return ips;
+}
+
+// 单跳目标校验：协议、主机名形态、解析结果。任何一项不过就抛错。
+// 测试放行：BOT_TEST=1 时允许 loopback（用例起本地 HTTP server 模拟机场），
+// 另外 FETCH_HOST_ALLOW 可以显式列白名单（host 或 host:port，逗号分隔），
+// 生产环境两者都不设，闸门全开。
+function fetchTargetAllowlisted(u) {
+  const host = String(u.hostname || '').replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
+  const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+  const raw = String(process.env.FETCH_HOST_ALLOW || '');
+  for (const item of raw.split(',')) {
+    const t = item.trim().toLowerCase();
+    if (!t) continue;
+    if (t === host || t === `${host}:${port}`) return true;
+  }
+  if (String(process.env.BOT_TEST || '') === '1' && net.isIP(host)) {
+    const s = host;
+    if (s === '::1' || s === '127.0.0.1') return true;
+    if (/^127\./.test(s)) return true;
+  }
+  return false;
+}
+
+async function assertFetchTarget(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl)); } catch { throw new Error('blocked target: invalid url'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`blocked scheme: ${u.protocol}`);
+  }
+  if (fetchTargetAllowlisted(u)) return u;
+  const host = String(u.hostname || '').replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
+  if (!host) throw new Error('blocked target: empty host');
+  if (host === 'localhost' || host.endsWith('.localhost')
+      || host === 'ip6-localhost' || host === 'localhost.localdomain') {
+    throw new Error(`blocked internal target: ${host}`);
+  }
+  if (net.isIP(host)) {
+    // 字面量 IP 直接判，省一次解析
+    if (ipIsBlocked(host)) throw new Error(`blocked internal target: ${host}`);
+    return u;
+  }
+  const ips = await guardResolveHost(host);
+  // 解析不到：目标不可达，交给请求本身去报错（与 Python 同策略，不在这里拦）
+  for (const ip of ips) {
+    if (ipIsBlocked(ip)) throw new Error(`blocked internal target: ${host} -> ${ip}`);
+  }
+  return u;
+}
+
+// 流式读取并封顶。声明长度超限直接拒，分块累积超限立即中止。
+async function readBodyCapped(res, maxBytes = FETCH_MAX_BYTES) {
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > maxBytes) throw new Error(`response too large: ${declared} bytes`);
+  // 没有可读流（测试桩、老 polyfill、204）时退回整段读取，再按字节截断。
+  // 有流时才是「边收边算」——真流式封顶靠这条，兜底只保证语义一致。
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`response too large: >${maxBytes} bytes`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new Error(`response too large: >${maxBytes} bytes`);
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* 已读完 */ }
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// 受控抓取：逐跳校验 + 限跳数 + 总超时 + 字节上限。返回 { res, text, finalUrl }。
+async function guardedFetchText(rawUrl, opts = {}) {
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : FETCH_TIMEOUT;
+  const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : FETCH_MAX_BYTES;
+  const headers = opts.headers || {};
+  const deadline = Date.now() + timeoutMs;
+  let target = String(rawUrl);
+  for (let hop = 0; hop <= FETCH_MAX_HOPS; hop++) {
+    await assertFetchTarget(target);            // 每一跳都重新校验，不只第一跳
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error('timeout');
+    const res = await fetch(target, {
+      headers,
+      redirect: 'manual',                       // 自己跟，才能逐跳校验落点
+      signal: AbortSignal.timeout(left),
+    });
+    const loc = res.headers.get('location');
+    if (REDIRECT_CODES.has(res.status) && loc) {
+      try { await res.body?.cancel(); } catch { /* 丢弃响应体 */ }
+      target = new URL(loc, target).toString();
+      continue;
+    }
+    const text = await readBodyCapped(res, maxBytes);
+    return { res, text, finalUrl: target };
+  }
+  throw new Error('too many redirects');
+}
+
 // 直接抓订阅响应头拿流量(不依赖 Sub-Store，最快)
 async function fetchFlowOnce(link, timeoutMs = FETCH_TIMEOUT, ua = SUB_UA) {
   const out = { ok: false, title: '', upload: 0, download: 0, total: 0, expire: 0, nodes: 0, hasInfo: false };
   try {
     // redirect: 'follow' 是显式声明（fetch 默认即 follow，此处防止上游被改动成 manual）；
     // 同时记录最终 URL：有些机场用 302 把链接指向真实订阅地址，排查时要能看到落到哪
-    const r = await fetch(link, {
+    const _got = await guardedFetchText(link, {
       headers: { 'user-agent': ua },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
     });
-    out.finalUrl = r.url || link;
+    const r = _got.res;
+    const _bodyText = _got.text;
+    out.finalUrl = _got.finalUrl || link;
     out.status = r.status;
     if (!r.ok) {
       out.err = `HTTP ${r.status}`;
@@ -816,7 +980,7 @@ async function fetchFlowOnce(link, timeoutMs = FETCH_TIMEOUT, ua = SUB_UA) {
       out.status = r.status;
       // 4xx/5xx 的正文里常写着真正原因（到期/用尽/设备超限/CF 验证页）。
       // 只留前 4KB，足够判定又不把 DB 撑大。
-      out.bodyHint = await r.text().then((t) => String(t || '').slice(0, 4000)).catch(() => '');
+      out.bodyHint = String(_bodyText || '').slice(0, 4000);
       out.notice = noticeKindOf(out.bodyHint);
       return out;
     }
@@ -859,7 +1023,7 @@ async function fetchFlowOnce(link, timeoutMs = FETCH_TIMEOUT, ua = SUB_UA) {
       }
     }
 
-    const body = await r.text();
+    const body = _bodyText;
     out.bytes = body.length;
     out.raw = body;
     // 2026-10-30：不再拿 Content-Type 当「这是网页」的证据。实测 cdn.heureka.club 用
@@ -3858,9 +4022,12 @@ async function rawClashFallback(entry) {
     const srcUrl = info?.data?.url;
     if (!srcUrl) return null;
     const srcUa = info?.data?.ua || SUB_UA;
-    const r = await fetch(srcUrl, { headers: { 'user-agent': srcUa }, signal: AbortSignal.timeout(30000) });
-    if (!r.ok) return null;
-    let text = await r.text();
+    const _got = await guardedFetchText(srcUrl, {
+      headers: { 'user-agent': srcUa },
+      timeoutMs: 30000,
+    });
+    if (!_got.res.ok) return null;
+    let text = _got.text;
     text = sanitizePrivateTypes(text);
     if (!/^\s*proxies\s*:/m.test(text)) return null;
     return text;
@@ -4088,12 +4255,12 @@ async function rawNodeFallback(entry) {
       const srcUrl = info?.data?.url;
       const srcUa = info?.data?.ua || SUB_UA;
       if (srcUrl) {
-        const r = await fetch(srcUrl, {
+        const _got = await guardedFetchText(srcUrl, {
           headers: { 'user-agent': srcUa },
-          signal: AbortSignal.timeout(30000),
+          timeoutMs: 30000,
         });
-        if (r.ok) {
-          const body = await r.text();
+        if (_got.res.ok) {
+          const body = _got.text;
           uris = bodyToUris(body);
           if (uris.length) raw = body;
         }
@@ -4180,12 +4347,12 @@ async function buildFromSourceNodes(entry, target) {
       const srcUrl = info?.data?.url;
       const srcUa = info?.data?.ua || SUB_UA;
       if (srcUrl) {
-        const r = await fetch(srcUrl, {
+        const _got = await guardedFetchText(srcUrl, {
           headers: { 'user-agent': srcUa },
-          signal: AbortSignal.timeout(30000),
+          timeoutMs: 30000,
         });
-        if (r.ok) {
-          const body = await r.text();
+        if (_got.res.ok) {
+          const body = _got.text;
           const parsed = applyExcludes(entry.name, parseNodes(body));
           if (parsed.length) {
             fallback = {
@@ -7334,12 +7501,14 @@ async function fetchNodes(link, timeoutMs = 20000) {
   // 2026-10-30：与 fetchFlow 同一套 UA 兜底 —— 首选 UA 拿不到节点就换 curl UA 再抓一次
   for (const ua of [SUB_UA, FALLBACK_SUB_UA]) {
     try {
-      const r = await fetch(link, {
+      // 2026-11-27 P1#7：同样走受控抓取（逐跳校验 + 字节上限）
+      const _got = await guardedFetchText(link, {
         headers: { 'user-agent': ua },
-        signal: AbortSignal.timeout(timeoutMs),
+        timeoutMs,
       });
+      const r = _got.res;
       if (!r.ok) { err = `HTTP ${r.status}`; continue; }
-      nodes = parseNodes(await r.text());
+      nodes = parseNodes(_got.text);
       if (nodes.length) { err = ''; break; }
       if (!err) err = '未解析到节点';
     } catch (e) { err = e.message || String(e); }
