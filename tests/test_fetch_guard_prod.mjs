@@ -43,4 +43,6 @@ const okFlow = await m.fetchFlow('http://example.invalid/', 1500);
 ck(okFlow && typeof okFlow === 'object', '公网目标未被闸门误杀（走正常失败路径）');
 
 console.log(`\n通过 ${pass} / 失败 ${fail}`);
-if (fail) process.exitCode = 1;
+// 2026-11-27：bot.mjs 被 import 时会启动 TG 轮询长连接，进程不会自己退。
+// 断言结果已经打完，直接 exit —— 否则 runner 等不到 code=0，整套算失败。
+process.exit(fail ? 1 : 0);
