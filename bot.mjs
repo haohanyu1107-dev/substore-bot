@@ -325,6 +325,20 @@ function gcRawFiles() {
   if (RAW_IN_DB || !RAW_GC) return;
   const keep = new Set();
   walkFlows((flow) => { if (flow.rawFile) keep.add(path.basename(flow.rawFile)); });
+  // [2026-11-27 P0#5-C] 备份 DB（bak-*）的 JSON 里也引用 raw 正文 —— GC 若只看
+  // 当前库，会把备份还能恢复出来的文件删掉，备份恢复后节点全空。扫描现有备份
+  // 里的 rawFile 引用一并保留。
+  try {
+    const dir = path.dirname(DB_FILE);
+    const base = path.basename(DB_FILE) + '.bak-';
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.startsWith(base)) continue;
+      try {
+        const txt = fs.readFileSync(path.join(dir, f), 'utf8');
+        for (const m of txt.matchAll(/"rawFile"\s*:\s*"raw\/([^"]+)"/g)) keep.add(m[1]);
+      } catch {}
+    }
+  } catch {}
   let names = [];
   try { names = fs.readdirSync(RAW_DIR); } catch { return; }
   for (const n of names) {
@@ -362,7 +376,12 @@ function flushDb() {
     walkFlows((flow, sub) => {
       if (typeof flow.raw !== 'string') return;
       const name = rawFileName(sub, flow);
-      try { writeRawFile(name, flow.raw); } catch (e) { console.error('raw write:', name, e.message); return; }
+      try { writeRawFile(name, flow.raw); } catch (e) {
+        // [2026-11-27 P0#5-B] 写失败就保持 flow.raw 内联进 JSON：宁可 DB 大一点，
+        // 也不能让 DB 引用一个不存在的 raw 文件（hydrate 读空 → 节点全丢）。
+        console.error('raw write inline-fallback:', name, e.message);
+        return;
+      }
       detached.push([flow, flow.raw]);
       flow.rawFile = `raw/${name}`;
       delete flow.raw;
@@ -421,7 +440,18 @@ function persist() {
   if (process.env.BOT_TEST === '1') return;
   // Bound the write delay even under continuous traffic (no debounce starvation).
   if (!flushTimer) flushTimer = setTimeout(() => {
-    if (!flushDb()) flushTimer = setTimeout(flushDb, 1000);
+    // [2026-11-27 P0#5-D] 旧实现失败后只重试一次，那次再失败（如磁盘瞬时满）
+    // 就永久停摆，脏数据滞留内存直到重启。改为指数退避持续重试，上限 60s。
+    let delay = 1000;
+    const retry = () => {
+      if (!dbDirty) { flushTimer = null; return; }
+      if (!flushDb()) {
+        delay = Math.min(delay * 2, 60000);
+        flushTimer = setTimeout(retry, delay);
+      } else flushTimer = null;
+    };
+    if (!flushDb()) { delay = Math.min(delay * 2, 60000); flushTimer = setTimeout(retry, delay); }
+    else flushTimer = null;
   }, 500);
 }
 
@@ -1872,6 +1902,15 @@ async function restoreFromTrash(cid, tid) {
     return { ok: false, why: '同名订阅已存在（可能已重新添加）' };
   }
   // 1) 加回用户列表
+  // [2026-11-27 P0#5-A] 垃圾箱副本与 active 订阅可能共享同一 rawFile 名（删除时
+  // JSON 深拷贝带走了 rawFile 路径）。恢复后若两者内容各自更新，写盘时互相覆盖。
+  // 这里把副本正文读回内联，摘掉 rawFile 引用，下次 flush 写成新文件。
+  if (sub.flow && sub.flow.rawFile && typeof sub.flow.raw !== 'string') {
+    try {
+      sub.flow.raw = fs.readFileSync(path.join(DB_DIR, sub.flow.rawFile), 'utf8');
+    } catch (e) { console.error('trash-restore raw read:', e.message); }
+    delete sub.flow.rawFile;
+  }
   const subs = subsOf(cid);
   subs.push(sub);
   setSubs(cid, subs);
