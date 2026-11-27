@@ -5132,7 +5132,7 @@ function adModeOf(cid) {
   return m === 'full' ? 'full' : 'lite';
 }
 function setAdMode(cid, mode) {
-  invalidateDlCache('adblock');
+  invalidateSubSettings(cid);
   DB.adblock = DB.adblock || {};
   // 显式记录 'off'（而不是删除键），这样用户主动关闭后不会被默认值重新打开
   DB.adblock[String(cid)] = (mode === 'full' || mode === 'lite') ? mode : 'off';
@@ -5148,7 +5148,7 @@ function anytlsModeOf(cid) {
   return m === 'hide' ? 'hide' : 'keep';
 }
 function setAnytlsMode(cid, mode) {
-  invalidateDlCache('anytls');
+  invalidateSubSettings(cid);
   DB.anytls = DB.anytls || {};
   DB.anytls[String(cid)] = mode === 'hide' ? 'hide' : 'keep';
   persist();
@@ -5581,7 +5581,7 @@ function routeModeOf(cid) {
   return v === 'off' ? 'off' : 'on';
 }
 function setRouteMode(cid, mode) {
-  invalidateDlCache('routing');
+  invalidateSubSettings(cid);
   DB.routing = DB.routing || {};
   // 显式记录 'off'（而不是删除键），这样用户主动关闭后不会被默认值重新打开
   DB.routing[String(cid)] = mode === 'on' ? 'on' : 'off';
@@ -14981,6 +14981,13 @@ async function deleteDeadNodes(cid, entry) {
 }
 
 // 过滤名单变更后让缓存与聚合立即重建（与 /nf 保持一致）
+// [2026-11-27 P0#4] 统一多层失效：dl/agg/rawNode 全清，设置类写路径调用。
+function invalidateSubSettings(cid) {
+  invalidateDlCache("settings:" + cid);
+  try { for (const k of [...aggCache.keys()]) if (String(k).startsWith(String(cid) + ":")) aggCache.delete(k); } catch (e) { console.error("invalidateSettings: aggCache", e?.message || e); }
+  try { rawNodeCache.clear(); } catch (e) { console.error("invalidateSettings: rawNodeCache", e?.message || e); }
+}
+
 function invalidateSubCaches(cid, sub, code) {
   // 2026-10-28：原来整个函数被 try 包住，前面任何一个缓存表没定义
   //（如 aggUrisCache / rawNodeCache 在导入顺序之外被引用）都会静默跳过
