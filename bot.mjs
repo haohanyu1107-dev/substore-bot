@@ -52,6 +52,26 @@ const AGG_CACHE_TTL_MS = Number(process.env.AGG_CACHE_TTL_MS || 5 * 60 * 1000);
 const AGG_CACHE_STALE_MS = Number(process.env.AGG_CACHE_STALE_MS || 30 * 60 * 1000);
 const aggCache = new Map();
 const aggRefreshing = new Set();
+
+// ── 单订阅下载缓存 + ETag（2026-11-27，与 Python bot 同款策略）────────────
+// /d/{code}/{target} 单订阅链路原本每次都跑 rawNodeFallback（回源/读盘）+
+// buildFromSourceNodes + completeProxyConfig + route/ad 注入，多设备并发刷新
+// 时 CPU 与源站请求双高。加一层短 TTL 渲染缓存：
+//   · 命中在 guardSubRequest 之后 → 授权/防盗/限流语义不变；
+//   · 带 If-None-Match 命中直接 304，正文不出网；
+//   · 写路径（手动刷新/删除/去广告/分流/anytls）整表清空，即时生效。
+const DL_CACHE_TTL_MS = Math.max(0, Number(process.env.DL_CACHE_TTL_MS || 180 * 1000));
+const DL_CACHE_MAX = Math.max(32, Number(process.env.DL_CACHE_MAX || 512));
+const dlCache = new Map(); // key: code|target → { ts, body, ct, headers, etag }
+function invalidateDlCache(reason = '') {
+  if (dlCache.size) {
+    dlCache.clear();
+    if (reason) console.log('dl-cache invalidated:', reason);
+  }
+}
+function dlEtagOf(body) {
+  return '"' + createHash('sha1').update(body).digest('hex').slice(0, 27) + '"';
+}
 // Never trust a public header alone to identify a background warm-up.
 const INTERNAL_WARM_TOKEN = randomBytes(24).toString('hex');
 const aggBuilds = new Map();
@@ -1778,6 +1798,7 @@ function isInvalid(flow) {
 
 // 从列表 + Sub-Store + 短码表彻底移除
 async function dropSub(cid, sub) {
+  invalidateDlCache('drop');
   const list = subsOf(cid).filter(s => s.name !== sub.name);
   setSubs(cid, list);
   unbindCode(sub);
@@ -5111,6 +5132,7 @@ function adModeOf(cid) {
   return m === 'full' ? 'full' : 'lite';
 }
 function setAdMode(cid, mode) {
+  invalidateDlCache('adblock');
   DB.adblock = DB.adblock || {};
   // 显式记录 'off'（而不是删除键），这样用户主动关闭后不会被默认值重新打开
   DB.adblock[String(cid)] = (mode === 'full' || mode === 'lite') ? mode : 'off';
@@ -5126,6 +5148,7 @@ function anytlsModeOf(cid) {
   return m === 'hide' ? 'hide' : 'keep';
 }
 function setAnytlsMode(cid, mode) {
+  invalidateDlCache('anytls');
   DB.anytls = DB.anytls || {};
   DB.anytls[String(cid)] = mode === 'hide' ? 'hide' : 'keep';
   persist();
@@ -5558,6 +5581,7 @@ function routeModeOf(cid) {
   return v === 'off' ? 'off' : 'on';
 }
 function setRouteMode(cid, mode) {
+  invalidateDlCache('routing');
   DB.routing = DB.routing || {};
   // 显式记录 'off'（而不是删除键），这样用户主动关闭后不会被默认值重新打开
   DB.routing[String(cid)] = mode === 'on' ? 'on' : 'off';
@@ -11291,6 +11315,7 @@ async function cbLink(q, cid, mid, entry) {
 // 🔄 刷新：重新抓取流量
 async function cbRefresh(q, cid, mid, entry) {
   await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '刷新中…' });
+  invalidateDlCache('refresh');
   const targets = entrySubs(cid, entry);
   let okN = 0, failN = 0;
   for (const s of targets) {
@@ -11923,6 +11948,23 @@ function slWantsHtmlPicker(ua) {
         return res.end(g.msg);
       }
     }
+    // ── 单订阅渲染缓存（agg 有自己的 aggCache，不走这里）──────────────
+    if (entry.kind !== 'agg' && !aggWarmRequest && DL_CACHE_TTL_MS > 0) {
+      const dlKey = `${entry.code}|${tkey}`;
+      const dlHit = dlCache.get(dlKey);
+      if (dlHit && Date.now() - dlHit.ts <= DL_CACHE_TTL_MS) {
+        const inm = String(req.headers?.['if-none-match'] || '').trim();
+        const outHeaders = { ...dlHit.headers, etag: dlHit.etag };
+        if (inm && inm === dlHit.etag) {
+          outHeaders['x-dl-cache'] = '304';
+          res.writeHead(304, outHeaders);
+          return res.end();
+        }
+        outHeaders['x-dl-cache'] = 'hit';
+        res.writeHead(200, outHeaders);
+        return res.end(dlHit.body);
+      }
+    }
     if (entry.kind === 'agg') {
       const rec = aggCache.get(aggKey);
       if (!aggWarmRequest && rec && Date.now() - rec.ts <= AGG_CACHE_TTL_MS) {
@@ -12055,7 +12097,7 @@ function slWantsHtmlPicker(ua) {
             built = { ...built, body: injectAntiAd(built.body, target, adMode) };
           }
           const { ext, contentType: ct } = formatResponseMeta(target);
-          res.writeHead(200, {
+          const dlHeaders = {
             'content-type': ct,
             'cache-control': 'no-store',
             [CLASH_TARGETS.includes(tkey) || MIHOMO_CLIENTS.includes(tkey) ? 'x-clash-completed' : 'x-config-completed']: String(built.count || 0),
@@ -12063,7 +12105,20 @@ function slWantsHtmlPicker(ua) {
             ...(built.truncated ? { 'x-node-truncated': `true; limit=${AGG_NODE_LIMIT}; dropped=${built.truncated}` } : {}),
             'profile-update-interval': '12',
             ...clientMetaHeaders(entry, ext),
-          });
+          };
+          // 单订阅构建结果入缓存（agg 走自己的 aggCache）
+          if (entry.kind !== 'agg' && DL_CACHE_TTL_MS > 0) {
+            const dlKey = `${entry.code}|${tkey}`;
+            if (dlCache.size >= DL_CACHE_MAX) {
+              const oldest = dlCache.keys().next().value;
+              if (oldest !== undefined) dlCache.delete(oldest);
+            }
+            const dlEtag = dlEtagOf(built.body);
+            dlCache.set(dlKey, { ts: Date.now(), body: built.body, ct, headers: dlHeaders, etag: dlEtag });
+            dlHeaders['etag'] = dlEtag;
+            dlHeaders['x-dl-cache'] = 'miss';
+          }
+          res.writeHead(200, dlHeaders);
           return res.end(built.body);
         }
         // Direct legacy fallback: if the source read succeeded but the
@@ -15212,7 +15267,7 @@ function releaseInstanceLock() {
   lockHeld = false;
 }
 
-export { COMMANDS, MENU_TEXT_RE, checkCommandTable, classifyNode, fetchTg as fetchTgEx, hydrateRaw as hydrateRawEx, forceFlushEx, netErrCode, isIdempotentTgMethod, healthPayload as healthPayloadEx, persistLazy as persistLazyEx, flushDb as flushDbEx, dbStats, parseNodes as parseNodesEx, uriFromNode as uriFromNodeEx, fetchUrisForSub as fetchUrisForSubEx, dropSub as dropSubEx, addSingleNodes as addSingleNodesEx, bundleOf as bundleOfEx, persist as persistEx, isFakeUri as isFakeUriEx, uriKey as uriKeyEx, flowRewriteName, dedupeClashProxies, clashItems, parseClashProxyList, yamlLineKV, yamlFlowMap, decodeYamlScalar, addSub, persist, setSubs, speedCache, subsOf, trashOf, applyExcludes, applyExcludesToClashText, collectEntryNodes, liveNodeCount, cnSubmit, cnShowResult, cnExportAlive, cnResultFor, cnSaveResult, cnAliveEntries, cnPollResults, cnBuildJob, cnResultToSpeed, cnAvailable, cnConsumerOnline, parseFlowInput, parseExpireInput, parseSizeToGb, parseJsonMeta, parseJsonConfig, importLocal, listParts, MANUAL_UNLIMITED, MANUAL_NEVER, effTotal, effUsed, effExpire, effUnlimited, effExpireNever, manualBadge, expireText, flowText, subStats as subStatsFn, detectStrictProtocols, PROTO_CLIENTS, isEmptyProxyConfig, sanitizePrivateTypes, CLASH_TARGETS, PROXY_SECTION_TARGETS, formatResponseMeta, bodyToUris, TARGETS, TARGET_KEYS, FORMAT_GROUPS, formatsText, upstreamText, adPanelText, adRuleUrl, injectAdRules, adModeOf, setAdMode, injectAntiAd, antiAdRuleUrl, antiAdSupported, ANTIAD_FILES, ghCdn, parseNodeLines, completeProxyConfig, isClashBody, clashProxyNames, completeClashConfig, INVIS, isBetterTitle, parseTitleFromDisposition, flowLine, normSubUrl, handleCallback, handleMessage, handleDocument, handleUpdate, DB, httpRequest, bindCode, resolveCode, dlLink, renderPickPage, parseNodes, fetchFlow, mergeFlowMetadata, refreshFlowEntry, autoFlowRefresh, rawNodeFallback, buildFromSourceNodes, legacyProxyLinesFromNodes, singboxOutboundFromNode, isInvalid, renderInfoPage, renderNodeFragment, pageShell, INFO_CSS, parseTitleHeader, subTitle, regionOf, nodeChips, normTls, REGION_FLAG, listHead, listPayload, listPages, soonText, subStatus, bar, daysLeft, consolidateSmall, SMALL_LIMIT, BUNDLE_TITLE, bundleOf, countNodes, subHealth, placeholderInfo, isFakeUri, pruneBundleFakeNodes, autoHealthCheck, helpText, menuText, speedTestEntry, runSpeedFlow, speedReportPayload, exportAliveSub, cleanDeadBundle, deleteDeadNodes, deleteDeadConfirm, speedDeadList, extractProxiesSection, splitProxyEntries, renameProxyEntry, mihomoAvailable, speedResultOf, persistSpeedResult, listPagePayload, refreshConfirmPayload, healthGroups, failedDetailText, healthStatsLine, healthPanelPayload, deletableGroups, presentExitProbe, exitProbeCalc, exitProbeMessages, exitProbeWebMessage, probePageHtml, rememberProbePage, exitProbeRichHtml, sendProbeRich, healthBadge, padCell, filterPanelPayload, mapPool, bundlePanelText, speedPickerText, MAIN_KEYBOARD, normTarget, deepLink, routePanelText, injectRouteRules, routeModeOf, setRouteMode, routeRuleUrl, routeUpstreamUrl, routeSupported, ROUTE_GROUPS, ROUTE_ORDER, ROUTE_PROXY, ROUTE_GROUP_NAMES, routeInjectClash, routeInjectSingbox, routeInjectLegacy, routeKindOf, completeSingboxConfig, groupByRegion, buildRegionGroups, REGION_CN, AI_BLOCKED_REGIONS, REGION_GROUP_MIN, guardPanelText, guardSubRequest, isKnownClientUa, ipLockOf, setIpLock, accessLogOf, logAccess, clientIp, rateLimited, CLIENT_UA_HINTS, RATE_MAX, anytlsModeOf, setAnytlsMode, filterAnytls, isAnytlsNode, clashYamlFromNodes, isAdmin, isApproved, authPanelText, authPanelMarkup, authGateText, authGateMarkup, authPendingList, authPendingOf, authApprovedList, handleAuthCallback, authStore, ADMIN_IDS, notifyAdmins, notifyUser, allowed, authNameOf, whoLine, liveSubNames, reconcileUserSubs, ensureEntryBacking, withListBack, nodeFilterKeywords, nameHitKw, uriHitKw, filterSubBundle, errorEvidenceKindOf, noticeSuffixOf, noticeLineOf,
+export { invalidateDlCache, dlCache, DL_CACHE_TTL_MS, dlEtagOf, COMMANDS, MENU_TEXT_RE, checkCommandTable, classifyNode, fetchTg as fetchTgEx, hydrateRaw as hydrateRawEx, forceFlushEx, netErrCode, isIdempotentTgMethod, healthPayload as healthPayloadEx, persistLazy as persistLazyEx, flushDb as flushDbEx, dbStats, parseNodes as parseNodesEx, uriFromNode as uriFromNodeEx, fetchUrisForSub as fetchUrisForSubEx, dropSub as dropSubEx, addSingleNodes as addSingleNodesEx, bundleOf as bundleOfEx, persist as persistEx, isFakeUri as isFakeUriEx, uriKey as uriKeyEx, flowRewriteName, dedupeClashProxies, clashItems, parseClashProxyList, yamlLineKV, yamlFlowMap, decodeYamlScalar, addSub, persist, setSubs, speedCache, subsOf, trashOf, applyExcludes, applyExcludesToClashText, collectEntryNodes, liveNodeCount, cnSubmit, cnShowResult, cnExportAlive, cnResultFor, cnSaveResult, cnAliveEntries, cnPollResults, cnBuildJob, cnResultToSpeed, cnAvailable, cnConsumerOnline, parseFlowInput, parseExpireInput, parseSizeToGb, parseJsonMeta, parseJsonConfig, importLocal, listParts, MANUAL_UNLIMITED, MANUAL_NEVER, effTotal, effUsed, effExpire, effUnlimited, effExpireNever, manualBadge, expireText, flowText, subStats as subStatsFn, detectStrictProtocols, PROTO_CLIENTS, isEmptyProxyConfig, sanitizePrivateTypes, CLASH_TARGETS, PROXY_SECTION_TARGETS, formatResponseMeta, bodyToUris, TARGETS, TARGET_KEYS, FORMAT_GROUPS, formatsText, upstreamText, adPanelText, adRuleUrl, injectAdRules, adModeOf, setAdMode, injectAntiAd, antiAdRuleUrl, antiAdSupported, ANTIAD_FILES, ghCdn, parseNodeLines, completeProxyConfig, isClashBody, clashProxyNames, completeClashConfig, INVIS, isBetterTitle, parseTitleFromDisposition, flowLine, normSubUrl, handleCallback, handleMessage, handleDocument, handleUpdate, DB, httpRequest, bindCode, resolveCode, dlLink, renderPickPage, parseNodes, fetchFlow, mergeFlowMetadata, refreshFlowEntry, autoFlowRefresh, rawNodeFallback, buildFromSourceNodes, legacyProxyLinesFromNodes, singboxOutboundFromNode, isInvalid, renderInfoPage, renderNodeFragment, pageShell, INFO_CSS, parseTitleHeader, subTitle, regionOf, nodeChips, normTls, REGION_FLAG, listHead, listPayload, listPages, soonText, subStatus, bar, daysLeft, consolidateSmall, SMALL_LIMIT, BUNDLE_TITLE, bundleOf, countNodes, subHealth, placeholderInfo, isFakeUri, pruneBundleFakeNodes, autoHealthCheck, helpText, menuText, speedTestEntry, runSpeedFlow, speedReportPayload, exportAliveSub, cleanDeadBundle, deleteDeadNodes, deleteDeadConfirm, speedDeadList, extractProxiesSection, splitProxyEntries, renameProxyEntry, mihomoAvailable, speedResultOf, persistSpeedResult, listPagePayload, refreshConfirmPayload, healthGroups, failedDetailText, healthStatsLine, healthPanelPayload, deletableGroups, presentExitProbe, exitProbeCalc, exitProbeMessages, exitProbeWebMessage, probePageHtml, rememberProbePage, exitProbeRichHtml, sendProbeRich, healthBadge, padCell, filterPanelPayload, mapPool, bundlePanelText, speedPickerText, MAIN_KEYBOARD, normTarget, deepLink, routePanelText, injectRouteRules, routeModeOf, setRouteMode, routeRuleUrl, routeUpstreamUrl, routeSupported, ROUTE_GROUPS, ROUTE_ORDER, ROUTE_PROXY, ROUTE_GROUP_NAMES, routeInjectClash, routeInjectSingbox, routeInjectLegacy, routeKindOf, completeSingboxConfig, groupByRegion, buildRegionGroups, REGION_CN, AI_BLOCKED_REGIONS, REGION_GROUP_MIN, guardPanelText, guardSubRequest, isKnownClientUa, ipLockOf, setIpLock, accessLogOf, logAccess, clientIp, rateLimited, CLIENT_UA_HINTS, RATE_MAX, anytlsModeOf, setAnytlsMode, filterAnytls, isAnytlsNode, clashYamlFromNodes, isAdmin, isApproved, authPanelText, authPanelMarkup, authGateText, authGateMarkup, authPendingList, authPendingOf, authApprovedList, handleAuthCallback, authStore, ADMIN_IDS, notifyAdmins, notifyUser, allowed, authNameOf, whoLine, liveSubNames, reconcileUserSubs, ensureEntryBacking, withListBack, nodeFilterKeywords, nameHitKw, uriHitKw, filterSubBundle, errorEvidenceKindOf, noticeSuffixOf, noticeLineOf,
 validateSubscriptionUrl, changeSubUrlSync, tryChangeSubUrl, remoteRegPayload, restoreSubInStore };
 
 if (!process.env.BOT_TEST && !NO_START) {
