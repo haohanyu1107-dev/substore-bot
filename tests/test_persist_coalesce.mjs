@@ -1,6 +1,7 @@
 // 2026-11-26 回归：访问日志写放大治理
 // 目标：多次 logAccess 只产生一次落盘，且落盘确实发生（不是吞掉不写）。
 // 运行：node --test tests/test_persist_coalesce.mjs
+delete process.env.BOT_TEST; delete process.env.DB_FILE;  // [2026-11-28] 外层环境隔离
 process.env.BOT_NO_START = '1';            // 不启轮询/定时器，只加载模块
 process.env.DB_FILE = '/tmp/coalesce-test-db.json';
 process.env.ACCESS_FLUSH_MS = '1000';

@@ -16,6 +16,7 @@ for (const dep of BOT_DEPS) {
   if (fs.existsSync(depSrc)) fs.writeFileSync(path.join(dir, dep), fs.readFileSync(depSrc));
 }
 fs.writeFileSync(modulePath, fs.readFileSync(src, 'utf8') + '\nexport { flushDb, aggCache };\n');
+delete process.env.BOT_NO_START; delete process.env.DB_FILE;  // [2026-11-28] 外层环境隔离
 process.env.BOT_TEST = '1';
 process.env.BOT_TOKEN = 'TEST-NO-SEND';
 process.env.ALLOWED_IDS = '8599860611';

@@ -5513,6 +5513,13 @@ h2{font-size:20px;margin:0 0 14px}p{color:#555;margin:0 0 12px}ol{color:#444;pad
 <p style="margin-top:16px;color:#888;font-size:13px">导入方式：客户端里选「订阅 / 配置 → 从链接导入」，粘贴链接后更新。</p>
 </body></html>`;
 
+// [2026-11-28 P1#8] 频率限制默认开启：代码层兜底，不再单纯依赖 nginx limit_req。
+// DB 里显式配置过（boolean）则尊重用户选择；从未配置过默认 true。
+function rateLimitOf(cid) {
+  const lock = ipLockOf(cid);
+  return lock && typeof lock.rateLimit === "boolean" ? lock.rateLimit : true;
+}
+
 function guardSubRequest(req, entry, target) {
   const ua = String(req.headers?.['user-agent'] || '');
   const ip = clientIp(req);
@@ -5535,17 +5542,18 @@ function guardSubRequest(req, entry, target) {
       return { code: 403, msg: isBrowserUa(ua) ? 'browser view' : 'unsupported client' };
     }
   }
-  // ② 频率限制（默认关）
-  if (lock.rateLimit && rateLimited(`sub:${entry.code}`)) {
-    return { code: 429, msg: 'too many requests' };
-  }
-  // ③ IP 绑定（默认关）
+  // ② IP 绑定（默认关）：硬拒绝放最前，被拒的请求不消耗限速配额
+  //    （rateLimited 只对通过检查的请求入桶，与 logAccess 只记成功请求一致）
   if (lock.on) {
     if (!lock.ip) {
       setIpLock(cid, { ...lock, ip, at: Date.now() });
     } else if (lock.ip !== ip) {
       return { code: 403, msg: 'ip locked' };
     }
+  }
+  // ③ 频率限制（[2026-11-28 P1#8] 默认开，见 rateLimitOf）
+  if (rateLimitOf(cid) && rateLimited(`sub:${entry.code}`)) {
+    return { code: 429, msg: 'too many requests' };
   }
   logAccess(cid, { ip, ua: ua.slice(0, 80), code: entry.code, fmt: target });
   return null;
@@ -5565,7 +5573,7 @@ function guardPanelText(cid) {
     reply_markup: { inline_keyboard: [
       [{ text: `${lock.on ? '🔓 解绑 IP' : '🔒 绑定 IP'}`, callback_data: 'lk:ip' },
        { text: `${lock.uaCheck ? '关闭' : '开启'} UA 检查`, callback_data: 'lk:ua' }],
-      [{ text: `${lock.rateLimit ? '关闭' : '开启'} 频率限制`, callback_data: 'lk:rate' },
+      [{ text: `${rateLimitOf(cid) ? '关闭' : '开启'} 频率限制`, callback_data: 'lk:rate' },
        { text: '🔄 刷新', callback_data: 'lk:re' }],
     ] },
     text: [
@@ -5577,13 +5585,13 @@ function guardPanelText(cid) {
       `<b>UA 检查</b>　${on(lock.uaCheck)}`,
       '<i>只放行已知代理客户端，挡爬虫和脚本盗链</i>',
       '',
-      `<b>频率限制</b>　${on(lock.rateLimit)}`,
+      `<b>频率限制</b>　${on(rateLimitOf(cid))}`,
       `<i>单订阅每分钟 ${RATE_MAX} 次上限</i>`,
       '',
       '<b>最近访问</b>',
       recent.length ? recent.join('\n') : '<i>暂无记录</i>',
       '',
-      '<i>默认全部关闭，不影响正常使用；建议至少开启「频率限制」</i>',
+      '<i>频率限制默认开启（单订阅每分钟 ${RATE_MAX} 次）；IP 绑定与 UA 检查默认关闭</i>',
     ].join('\n'),
   };
 }
@@ -10343,6 +10351,11 @@ async function handleCallback(q) {
         caption: `📄 失效节点清单 · ${hit.rec.bad} 个`,
       });
     }
+    if (code === 'cancel') {
+      DEADNODES_CANCEL.add(String(cid));
+      await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '正在取消…' });
+      return;
+    }
     if (code === 'rescan') {
       await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '重新体检中…' });
       return cmdDeadNodes(cid, '/deadnodes all', (p) => tgCall('sendMessage', { chat_id: cid, ...p }));
@@ -10385,7 +10398,7 @@ async function handleCallback(q) {
     } else if (act === 'ua') {
       setIpLock(cid, { ...cur, uaCheck: !cur.uaCheck });
     } else if (act === 'rate') {
-      setIpLock(cid, { ...cur, rateLimit: !cur.rateLimit });
+      setIpLock(cid, { ...cur, rateLimit: !rateLimitOf(cid) });
     }
     await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '已更新' });
     return editMsg(cid, mid, withListBack(guardPanelText(cid)));
@@ -13391,6 +13404,7 @@ async function speedTestEntry(entry, onProgress) {
 // 合并后按 DEADNODES_BATCH 一批起一次内核，全库约 3-6 分钟。
 const DEADNODES_PER_PAGE = 25;
 const DEADNODES_BATCH = Number(process.env.DEADNODES_BATCH || 300);
+const DEADNODES_CANCEL = new Set();  // 用户请求取消体检的 cid
 const DEADNODES_TTL = 30 * 60 * 1000;
 const DEADNODES_CACHE = new Map();
 
@@ -13501,9 +13515,14 @@ async function deadNodesScan(cid, entries, onProgress) {
   let bad = 0;
   for (let i = 0; i < flat.length; i += DEADNODES_BATCH) {
     const chunk = flat.slice(i, i + DEADNODES_BATCH);
+    if (DEADNODES_CANCEL.has(String(cid))) {
+      DEADNODES_CANCEL.delete(String(cid));
+      try { await onProgress(`⏹ <b>体检已取消</b> · 已扫 ${Math.min(i, flat.length)}/${flat.length}`); } catch {}
+      return null;
+    }
     if (onProgress) {
       try {
-        await onProgress(`🩺 <b>节点体检中</b> · ${Math.min(i + chunk.length, flat.length)}/${flat.length}\n<i>已发现 ${bad} 个失效</i>`);
+        await onProgress(`🩺 <b>节点体检中</b> · ${Math.min(i + chunk.length, flat.length)}/${flat.length}\n<i>已发现 ${bad} 个失效</i>`, [[{ text: '⏹ 取消体检', callback_data: 'deadnodes:cancel' }]]);
       } catch {}
     }
     let r;
@@ -13623,8 +13642,8 @@ async function cmdDeadNodes(cid, text, send) {
     ? `🩺 开始体检 ${targets.length} 条订阅的节点…\n<i>全库节点较多，预计 20-25 分钟；跑完直接把清单发这里，期间可以先去忙别的。</i>`
     : `🩺 开始体检 ${targets.length} 条订阅的节点…\n<i>真实出网检测，请稍候。</i>` });
   const mid = sent?.result?.message_id;
-  const edit = (t) => (mid
-    ? tgCall('editMessageText', { chat_id: cid, message_id: mid, parse_mode: 'HTML', disable_web_page_preview: true, text: t }).catch(() => {})
+  const edit = (t, kb) => (mid
+    ? tgCall('editMessageText', { chat_id: cid, message_id: mid, parse_mode: 'HTML', disable_web_page_preview: true, text: t, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) }).catch(() => {})
     : Promise.resolve());
   let rec;
   try {
@@ -13632,6 +13651,7 @@ async function cmdDeadNodes(cid, text, send) {
   } catch (e) {
     return edit(`体检失败：${esc(e.message)}`);
   }
+  if (!rec) return;
   const v = deadNodesRender(rec, 0);
   const kb = deadNodesKb(v.page, v.pages, rec.bad > 0);
   if (mid) {
