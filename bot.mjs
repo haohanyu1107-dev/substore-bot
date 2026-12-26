@@ -254,6 +254,13 @@ try {
   // A corrupt/unreadable database must never silently become an empty DB.
   if (e.code !== 'ENOENT') throw new Error(`Cannot load bot database ${DB_FILE}: ${e.message}`);
 }
+// ── 2026-12-26：合集名称统一「单节点合集」──
+// 旧数据里合集的 title 还留着旧名「自建合集」，和底部键盘 / 命令 / 面板的「单节点合集」
+// 对不上。加载时一次性归一：只改这一个旧名，用户自己起的名字（如「极速100节点」）不动。
+for (const _list of Object.values(DB.users || {})) {
+  if (!Array.isArray(_list)) continue;
+  for (const _s of _list) if (_s && _s.bundle && _s.title === '自建合集') _s.title = '单节点合集';
+}
 // ── 订阅正文外置（2026-11-26，P1）──
 // 16MB 库里有约 12MB 是订阅原始正文（flow.raw）：66 条在线订阅 6.97MB（最大 818KB）
 // + 250 条回收站副本。它们只读、体量大、几乎不变，却被卷进每次 JSON.stringify。
@@ -2724,14 +2731,22 @@ function trimUriTail(s) {
 // 注意：mihomo 的 /proxies API 出于安全不返回 server/port，必须从原文提取
 function proxyEntryServer(entry) {
   const s = String(entry);
-  let m = s.match(/"server"\s*:\s*"([^"]+)"/) || s.match(/'server'\s*:\s*'([^']+)'/);
+  // 2026-12-26：本地 clashYamlFromNodes 生成的是 YAML flow 风格（键不带引号：
+  // `- {name: "…", server: "1.2.3.4", port: 443, …}`），旧正则只认 `"server"` 带引号的
+  // JSON 形态 → server/port 全空，测速报告里地址是空的。键的引号改成可选。
+  let m = s.match(/(?:^|[{,\s])["']?server["']?\s*:\s*"([^"]+)"/) || s.match(/(?:^|[{,\s])["']?server["']?\s*:\s*'([^']+)'/);
   if (m) {
-    const mp = s.match(/"port"\s*:\s*(\d+)/) || s.match(/'port'\s*:\s*(\d+)/);
+    const mp = s.match(/(?:^|[{,\s])["']?port["']?\s*:\s*["']?(\d+)/);
     return { server: m[1], port: mp ? Number(mp[1]) : null };
   }
   m = s.match(/^\s+server\s*:\s*(\S+)/m);
   if (m) {
     const mp = s.match(/^\s+port\s*:\s*(\d+)/m);
+    return { server: m[1].replace(/^["']|["']$/g, ''), port: mp ? Number(mp[1]) : null };
+  }
+  m = s.match(/(?:^|[{,\s])["']?server["']?\s*:\s*([^,}\s]+)/);
+  if (m) {
+    const mp = s.match(/(?:^|[{,\s])["']?port["']?\s*:\s*["']?(\d+)/);
     return { server: m[1].replace(/^["']|["']$/g, ''), port: mp ? Number(mp[1]) : null };
   }
   return { server: '', port: null };
@@ -2924,11 +2939,11 @@ function clashProxyFromNode(node) {
       //    但 Clash/JSON 来源（Sub-Store producer 回读、本地兜底重建）
       //    把公钥放在 node.reality['public-key']/['short-id']。
       //    此前只读 node.pbk，导致 Reality 节点生成的 reality-opts 公钥恒为空，
-      //    客户端连接必然失败（自建合集 34 个 Reality 节点全灭的根因）。
+      //    客户端连接必然失败（单节点合集 34 个 Reality 节点全灭的根因）。
       const rk = realityKeys(node);
       base['reality-opts'] = { 'public-key': rk.pbk, 'short-id': rk.sid };
       // ⚠️ 2026-10-18：REALITY 客户端强制要求 uTLS。缺 client-fingerprint 时
-      //    内核握手直接失败，现象与「节点已死」完全一样（自建合集大面积假死的第二根因）。
+      //    内核握手直接失败，现象与「节点已死」完全一样（单节点合集大面积假死的第二根因）。
       if (!base['client-fingerprint']) base['client-fingerprint'] = 'chrome';
     }
   }
@@ -4148,7 +4163,9 @@ async function dropBundleNode(cid, idx) {
 // 2026-12-25：合集里能真正转成 Clash 代理的节点数（坏链接/公告/占位不算）。
 // 测速只测这些 —— 面板/清单标出「可测 N」，和测速报告的节点数就对得上了。
 function bundleUsableCount(parsed) {
-  return (parsed || []).filter((n) => n && n.server && classifyNode(n) === 'real').length;
+  // 2026-12-26：再加一道 clashProxyFromNode —— 合集下发/测速走的是本地 Clash 生成，
+  // 转不出代理的节点（协议不支持等）测不到，不能算进「可测」。
+  return (parsed || []).filter((n) => n && n.server && classifyNode(n) === 'real' && clashProxyFromNode(n)).length;
 }
 function bundleNodesOf(sub) {
   let list = parseNodes((sub.nodes || []).join('\n'));
@@ -4178,7 +4195,7 @@ function bundleListText(cid) {
   };
 }
 
-// 📦 自建合集面板（底部键盘「自建合集」入口）
+// 📦 单节点合集面板（底部键盘「🧩 单节点合集」入口）
 // 展示合集概况 + 快捷操作按钮（查看节点 / 整合小订阅 / 导出 / 删除）
 function bundlePanelText(cid) {
   const b = bundleOf(cid);
@@ -4186,7 +4203,7 @@ function bundlePanelText(cid) {
     return {
       parse_mode: 'HTML', disable_web_page_preview: true,
       text: [
-        `📦 <b>自建合集</b>`,
+        `📦 <b>${BUNDLE_TITLE}</b>`,
         '',
         '<blockquote>📭 还没有合集</blockquote>',
         '',
@@ -4222,7 +4239,7 @@ function bundlePanelText(cid) {
   return {
     parse_mode: 'HTML', disable_web_page_preview: true,
     text: [
-      `📦 <b>自建合集</b>`,
+      `📦 <b>${BUNDLE_TITLE}</b>`,
       `<i>零散节点自动汇集 · 可独立导出</i>`,
       '',
       `<blockquote>${countLine}\n${chips ? `🌏 ${chips}\n` : ''}${preview}${parsed.length > 6 ? `\n<i>…另有 ${parsed.length - 6} 个</i>` : ''}</blockquote>`,
@@ -4845,9 +4862,15 @@ function uriFromNode(node) {
   }
 
   if (type === 'anytls') {
+    const rk = realityKeys(node);
     const params = {
       sni: node.sni || node.servername,
       insecure: node['skip-cert-verify'] || node.skipCertVerify ? 1 : null,
+      // 2026-12-26：anytls 也有 reality 节点 —— 原来只写 sni/insecure，pbk/sid/fp 全丢，
+      // 导出的 anytls:// 到客户端里 reality 参数没了（延迟测试/URI 导出同受此影响）。
+      pbk: rk.pbk,
+      sid: rk.sid,
+      fp: node['client-fingerprint'] || node.client_fingerprint,
     };
     return `anytls://${encodeURIComponent(node.password || '')}@${server}:${port}${uriQuery(params)}${tag}`;
   }
@@ -4868,6 +4891,22 @@ function urisFromClashText(text) {
   return bodyToUris(raw);
 }
 
+// 2026-12-26：单节点合集本地生成 Clash 正文（绕开 Sub-Store 的 ClashMeta 转换）。
+// 实测 Sub-Store 的 ClashMeta producer 会把「anytls + reality(pbk/sid)」节点整条丢掉
+// （合集 109 条只出 108 个 proxies，/download/<name>/ClashMeta 实测 proxies 少一条）：
+// 于是 /d/ 下发、延迟测试、导出全都比合集少一条，面板写 109 个节点、测速却只测 108。
+// 合集正文本来就在本地 sub.nodes，直接本地构建（clashYamlFromNodes 会保留 reality-opts，
+// mihomo v1.19.31 `-t` 实测可载入）。
+function localBundleClash(entry) {
+  try {
+    if (!entry || entry.kind !== 'sub') return '';
+    const su = subOfEntry(entry);
+    if (!su || !su.bundle || !Array.isArray(su.nodes) || !su.nodes.length) return '';
+    const y = clashYamlFromNodes(parseNodes(su.nodes.join('\n')));
+    return /^\s*proxies\s*:/m.test(y) ? y : '';
+  } catch { return ''; }
+}
+
 // 源站能提供 Clash 节点、但 Sub-Store 的 URI/sing-box producer 报错时使用。
 // 返回空数组表示没有可靠源内容，调用方仍走原来的 500/错误提示。
 async function rawNodeFallback(entry) {
@@ -4881,7 +4920,8 @@ async function rawNodeFallback(entry) {
   // 当其它格式 producer 失败时，这条路径会再次穿过 Sub-Store，导致明明能
   // 解析的源站节点最终仍拿不到内容。源站 Clash 正文是各格式本地生成的
   // 唯一稳定输入，失败时才由 Sub-Store 兜底。
-  let raw = await rawClashFallback(entry);
+  // 2026-12-26：单节点合集本地优先（Sub-Store 的 ClashMeta 转换会丢 anytls+reality 节点）
+  let raw = localBundleClash(entry) || await rawClashFallback(entry);
   let uris = [];
   if (!raw || !parseNodes(raw).length) {
     try {
@@ -8243,7 +8283,11 @@ function parseNodes(body) {
       const at = hp.lastIndexOf('@');
       const userinfo = at > 0 ? hp.slice(0, at) : '';
       const uiDec = (() => { try { return decodeURIComponent(userinfo); } catch { return userinfo; } })();
-      if (scheme === 'vless') n.uuid = uiDec;
+      if (scheme === 'vless') {
+        // 2026-12-26：旧版 v2rayN 二次 base64 的 vless 链接，userinfo 可能是「:uuid」
+        // （冒号前是空的 encryption 位）→ 之前 uuid 带着冒号，节点永远连不上。
+        n.uuid = uiDec.startsWith(':') ? uiDec.slice(1) : uiDec;
+      }
       else if (scheme === 'trojan' || scheme === 'trojan-go' || scheme === 'hysteria' || scheme === 'hysteria2' || scheme === 'hy2' || scheme === 'tuic' || scheme === 'anytls') {
         if (scheme === 'tuic') {
           // tuic userinfo 形态："uuid:password" 组合（%3A 编码）/ 仅 uuid（password 在 query）
@@ -8269,6 +8313,10 @@ function parseNodes(body) {
       n.sid = params.sid || '';
       if (scheme === 'hysteria' || scheme === 'hysteria2' || scheme === 'hy2') n.net = n.net || (params.obfs ? 'obfs' : 'brutal');
     }
+    // 2026-12-26：旧版链接（v2rayN 二次 base64 的 vless 等）没有 #fragment，名字在
+    // ?remarks= 里 → 之前 name 空 → unifyNodeNames 把空名当占位跳过 → 面板出现无名行、
+    // 测速报告和面板名字对不上。这里回填。
+    if (!n.name && params.remarks) n.name = cleanName(params.remarks);
     // 2026-11-15：占位/公告条目常在订阅里伪装成真节点（trojan://uuid@empty.node:443 之类），
     // 以前它们会污染合集、还会被当成可测速节点。这里按 host 黑名单剔除。
     const badHost = /^(empty\.node|localhost|example\.(?:com|net|org)|0\.0\.0\.0|127\.0\.0\.1|::1)$/i
@@ -9313,7 +9361,7 @@ function menuText(subs, cid) {
     lines.push(
       '',
       '⌁ <b>快捷操作</b> <i>（点击底部菜单即可使用）</i>',
-      '📦 自建合集　·　🔗 聚合链接',
+      '📦 单节点合集　·　🔗 聚合链接',
       '⏰ 临期提醒　·　🔄 更新订阅',
       '📶 延迟测试　·　❓ 使用帮助',
       '👥 授权管理　·　♻️ 撤销删除',
@@ -10855,7 +10903,7 @@ async function handleMessage(msg) {
   if (/^(临期列表|临期提醒|临期|到期)$/.test(tnorm)) return send(subsOf(cid).length ? soonText(subsOf(cid)) : { text: '还没有订阅。' });
   if (/^(聚合链接|聚合订阅|聚合)$/.test(tnorm)) return handleMessage({ chat: { id: cid }, text: '/agg' });
   if (/^(更新订阅|刷新流量|刷新|更新所有)$/.test(tnorm)) return handleMessage({ chat: { id: cid }, text: '/r' });
-  // 📦 自建合集：管理本地合集（查看/整合/导出）
+  // 📦 单节点合集：管理本地合集（查看/整合/导出）
   if (/^(自建合集|合集|单节点合集)$/.test(tnorm)) return send(bundlePanelText(cid));
   // 🛡 去广告：打开面板（点一次看状态，用 /ad lite|full|off 切换）
   if (/^(去广告|广告过滤|adblock)$/.test(tnorm)) return send(adPanelText(cid));
@@ -11828,7 +11876,7 @@ async function cbListAction(q, cid, mid, op, rest) {
           reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'lf:list:back' }]] },
         });
       }
-      // ⚡ 合集测速：直接对「自建合集」跑测速（无需绕主菜单）
+      // ⚡ 合集测速：直接对「单节点合集」跑测速（无需绕主菜单）
       if (action === 'bspeed') {
         await tgCall('answerCallbackQuery', { callback_query_id: q.id });
         const b = bundleOf(cid);
@@ -11870,7 +11918,7 @@ async function cbListAction(q, cid, mid, op, rest) {
         });
       }
       // ⬅️ 返回合集面板
-      // 📦 自建合集面板（列表底部按钮进入）
+      // 📦 单节点合集面板（列表底部按钮进入）
       if (action === 'bundle') {
         await tgCall('answerCallbackQuery', { callback_query_id: q.id });
         return editMsg(cid, mid, bundlePanelText(cid));
@@ -13660,6 +13708,9 @@ function cnBuildJob(cid, entry, c) {
 // 现拉 Clash 配置重建节点原文列表（与 speedTestEntry 相同的回退链）。
 async function cnFetchProxyEntries(entry) {
   try {
+    // 2026-12-26：单节点合集本地构建（Sub-Store 的 ClashMeta 转换会丢 anytls+reality 节点）
+    const lb = localBundleClash(entry);
+    if (lb) return splitProxyEntries(extractProxiesSection(lb));
     const r = await fetch(dlLink(entry, 'ClashMeta'), { headers: { 'user-agent': SUB_UA }, signal: AbortSignal.timeout(30000) });
     const body = r.ok ? await r.text() : '';
     if (!/^\s*proxies\s*:/m.test(body)) return [];
@@ -13669,6 +13720,9 @@ async function cnFetchProxyEntries(entry) {
 
 async function cnEnqueue(cid, entry, c) {
   const job = cnBuildJob(cid, entry, c);
+  // 2026-12-26：单节点合集以「当前正文」为准 —— c 是上一轮测速快照，删/加节点后条数已变，
+  // 继续用快照会重测旧节点（删掉的还在测、新加的测不到）。
+  if (entry.kind === 'sub' && subOfEntry(entry)?.bundle) job.proxies = [];
   if (!job.proxies.length) {
     job.proxies = await cnFetchProxyEntries(entry);
   }
@@ -14188,11 +14242,17 @@ function splitProxyEntries(section) {
 
 // 从节点条目里读原始名字
 function proxyEntryName(entry) {
-  let m = String(entry).match(/"name"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  const s = String(entry);
+  // 2026-12-26：兼容 YAML flow 无引号键（`- {name: "…", type: vless, …}` —— 本地
+  // clashYamlFromNodes 的格式）。旧写法只认 `"name"` 带引号 → 本地生成的正文里
+  // 名字全是空 → 测速报告变成「节点N」、统一名判断也失效。
+  let m = s.match(/(?:^|[{,\s])["']?name["']?\s*:\s*"((?:[^"\\]|\\.)*)"/);
   if (m) { try { return JSON.parse(`"${m[1]}"`); } catch { return m[1]; } }
-  m = String(entry).match(/'name'\s*:\s*'([^']*)'/);
+  m = s.match(/(?:^|[{,\s])["']?name["']?\s*:\s*'([^']*)'/);
   if (m) return m[1];
-  m = String(entry).match(/^\s*-\s*name\s*:\s*(.+)$/m);
+  m = s.match(/^\s*-\s*name\s*:\s*(.+)$/m);
+  if (m) return yval(m[1]);
+  m = s.match(/(?:^|[{,\s])["']?name["']?\s*:\s*([^,}\n]+)/);
   if (m) return yval(m[1]);
   return '';
 }
@@ -14335,17 +14395,21 @@ async function speedTestEntry(entry, onProgress) {
   const started = Date.now();
   if (entry.kind === 'agg') await ensureCollection(entry.cid).catch(() => {});
 
-  // 1. 拿 Clash 配置(与 /d/ 相同的回退链: Sub-Store → 源站原文)
-  let body = '';
-  try {
-    const r = await fetch(dlLink(entry, 'ClashMeta'), { headers: { 'user-agent': SUB_UA }, signal: AbortSignal.timeout(30000) });
-    body = r.ok ? await r.text() : '';
-  } catch {}
+  // 1. 拿 Clash 配置(与 /d/ 相同的回退链: 自建合集本地构建 → Sub-Store → 源站原文)
+  // 2026-12-26：单节点合集本地优先 —— Sub-Store 的 ClashMeta 转换会静默丢掉
+  // 「anytls + reality(pbk/sid)」节点（109 条只出 108 个 proxies），测速少测一条。
+  let body = localBundleClash(entry);
+  if (!/^\s*proxies\s*:/m.test(body)) {
+    try {
+      const r = await fetch(dlLink(entry, 'ClashMeta'), { headers: { 'user-agent': SUB_UA }, signal: AbortSignal.timeout(30000) });
+      body = r.ok ? await r.text() : '';
+    } catch {}
+  }
   if (!/^\s*proxies\s*:/m.test(body)) {
     const raw = await rawClashFallback(entry);
     if (raw) body = raw;
   }
-  // 自建合集：Sub-Store 结构漂移/重置时，直接用本地节点兜底
+  // 单节点合集：Sub-Store 结构漂移/重置时，直接用本地节点兜底
   if (!/^\s*proxies\s*:/m.test(body) && entry.kind === 'sub') {
     const sub0 = subsOf(entry.cid).find(x => x.name === entry.name);
     if (sub0?.bundle && sub0.nodes?.length) {
@@ -14565,10 +14629,16 @@ async function deadNodesScan(cid, entries, onProgress) {
     }
     let body = '';
     try {
-      const r = await fetch(dlLink({ kind: 'sub', cid: String(cid), name: e.name, code: e.code }, 'ClashMeta'), {
-        headers: { 'user-agent': SUB_UA }, signal: AbortSignal.timeout(30000),
-      });
-      body = r.ok ? await r.text() : '';
+      const _de = { kind: 'sub', cid: String(cid), name: e.name, code: e.code };
+      // 2026-12-26：与 /d/ 下发同源 —— 自建合集本地构建优先，Sub-Store 的 Clash
+      // 转换会静默丢节点（anytls+Reality 被丢），体检数量也会跟着少。
+      body = localBundleClash(_de);
+      if (!/^\s*proxies\s*:/m.test(body)) {
+        const r = await fetch(dlLink(_de, 'ClashMeta'), {
+          headers: { 'user-agent': SUB_UA }, signal: AbortSignal.timeout(30000),
+        });
+        body = r.ok ? await r.text() : '';
+      }
     } catch {}
     if (!/^\s*proxies\s*:/m.test(body)) continue;
     const raws = splitProxyEntries(extractProxiesSection(body));
@@ -16443,7 +16513,7 @@ function normalizeCachedNodeCounts() {
   let fixed = 0;
   for (const cid of Object.keys(DB.users || {})) {
     for (const s of subsOf(cid)) {
-      // 2026-11-15：bundle（自建合集）没有 flow.raw，此前被整段跳过，
+      // 2026-11-15：bundle（单节点合集）没有 flow.raw，此前被整段跳过，
       // 导致 bot 侧显示 129 而实际导出只有 83。合集的数据源是 nodes 数组本身，
       // 这里按 parseNodes(nodes.join()) 重算，保证显示值与真实导出一致。
       if (s.bundle) {
@@ -16547,7 +16617,7 @@ async function providerWarmTick() {
       for (const s of arr || []) {
         if (!s.nameUnify) continue;
         let raw = s.flow && s.flow.raw;
-        // 2026-12-20：bundle（自建合集）没有 flow.raw，节点在 s.nodes（URI 字符串数组）里
+        // 2026-12-20：bundle（单节点合集）没有 flow.raw，节点在 s.nodes（URI 字符串数组）里
         if (!raw && Array.isArray(s.nodes) && s.nodes.length) raw = s.nodes.join('\n');
         if (!raw) continue;
         let nodes = [];
@@ -16760,5 +16830,6 @@ if (!process.env.BOT_TEST && !NO_START) {
 export { subHealth as subHealthEx, healthBadge as healthBadgeEx, healthCleanupGroups as healthCleanupGroupsEx, healthCleanupNames as healthCleanupNamesEx, purgeSubs as purgeSubsEx, cleanupAskPayload as cleanupAskPayloadEx, healthCleanupDo as healthCleanupDoEx, healthPanelPayload as healthPanelPayloadEx, healthGroups as healthGroupsEx, applyAliveIgnore as applyAliveIgnoreEx, aliveIgnoreNames as aliveIgnoreNamesEx, probeNodesAlive as probeNodesAliveEx, subCachedNodes as subCachedNodesEx, setAliveProbe as setAliveProbeEx, collectEntryNodes as collectEntryNodesEx, bodyToUris as bodyToUrisEx, parseClashProxyList as parseClashProxyListEx, clashObjToNode as clashObjToNodeEx, dropUnreachable as dropUnreachableEx, guardedFetchText as guardedFetchTextEx, splitProxyEntries as splitProxyEntriesEx, extractProxiesSection as extractProxiesSectionEx, ssJson as ssJsonEx, applyExcludes as applyExcludesEx, assertFetchTarget as assertFetchTargetEx };
 
 export { sanitizeBundleNow, bundleUsableCount, parseVmessJson };
+export { localBundleClash, cnFetchProxyEntries };
 
 export { restoreFromTrash as restoreFromTrashEx, providerShortOf as providerShortOfEx, warmProviders as warmProvidersEx, providerOfHost as providerOfHostEx, unifyNodeNames as unifyNodeNamesEx, renameUrisByPairs as renameUrisByPairsEx, unifyRegionKey as unifyRegionKeyEx, isUnifiedNodeName as isUnifiedNodeNameEx, looseProxyId as looseProxyIdEx, urlHostPathOf as urlHostPathOfEx, detailPayload as detailPayloadEx, flowCardText as flowCardTextEx, protoDistText as protoDistTextEx, siteUrlOfNodes as siteUrlOfNodesEx, statusLabelOf as statusLabelOfEx, gbFmt as gbFmtEx, dateTimeCST as dateTimeCSTEx, flowDotOf as flowDotOfEx, SITE_NODE_RX as SITE_NODE_RX_EX };
