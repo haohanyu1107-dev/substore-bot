@@ -230,6 +230,7 @@ const DEFAULT_FMT = 'ClashMeta';
 // ────────── KV: 内存 Map + 落盘 JSON ──────────
 import dns from 'node:dns';
 import net from 'node:net';
+import tls from 'node:tls';
 // 本机 IPv6 只有默认路由、实际不可达（实测 connect 1.5ms 即失败）。
 // Node 17+ 默认 verbatim，AAAA 在前会让每次新连接先撞一次死路。
 dns.setDefaultResultOrder(process.env.DNS_ORDER || 'ipv4first');
@@ -324,6 +325,11 @@ function hydrateRaw() {
 // 只有被 DB 引用的正文文件才保留；删订阅/清回收站后的孤儿文件在这里清掉。
 function gcRawFiles() {
   if (RAW_IN_DB || !RAW_GC) return;
+  // [2026-12-26] 测试进程永不跑 GC：单测把 DB_FILE 放 /tmp 时 RAW_DIR 会跟着落到 /tmp/raw，
+  // 若 /tmp/raw 被符号链接到生产 raw 目录，测试库（无 rawFile 引用）会把生产正文全删光。
+  if (process.env.BOT_TEST === '1') return;
+  // 同理：RAW_DIR 本身是符号链接时拒删（生产目录是真实目录，不是链接）。
+  try { if (fs.lstatSync(RAW_DIR).isSymbolicLink()) return; } catch {}
   const keep = new Set();
   walkFlows((flow) => { if (flow.rawFile) keep.add(path.basename(flow.rawFile)); });
   // [2026-11-27 P0#5-C] 备份 DB（bak-*）的 JSON 里也引用 raw 正文 —— GC 若只看
@@ -508,8 +514,6 @@ function healthPayload() {
 // 参考 sublinkPro / wizwiz 等项目的做法——把高频操作放在输入框下方。
 // 说明：ReplyKeyboard 的按钮文本会作为普通消息发出，由 handleMessage 的文字匹配处理。
 const TG_API_TIMEOUT = Number(process.env.TG_API_TIMEOUT || 20000);
-// 启动时刷新常驻键盘使用不可见占位文本，消息会立即删除，不打扰用户。
-const KB_REFRESH_TEXT = '\u2063';
 const TG_FILE_TIMEOUT = Number(process.env.TG_FILE_TIMEOUT || 60000);
 const MAIN_KEYBOARD = {
   keyboard: [
@@ -524,9 +528,6 @@ const MAIN_KEYBOARD = {
   resize_keyboard: true,
   input_field_placeholder: '发送订阅链接即可添加 · 或点下方按钮',
 };
-async function setReplyKeyboard(cid, markup) {
-  return tgCall('sendMessage', { chat_id: cid, text: KB_REFRESH_TEXT, reply_markup: markup, skipKbRefresh: true });
-}
 const HIDE_KEYBOARD = { remove_keyboard: true };
 // ────────── Telegram 传输层：网络失败重试 ──────────
 // 背景（2026-11-26）：journal 里每天 30–50 条 "tg xxx: fetch failed"。实测 30 次串行
@@ -545,6 +546,14 @@ function netErrCode(e) {
   if (!e) return '';
   if (e.name === 'TimeoutError' || e.name === 'AbortError') return 'TIMEOUT';
   return e.cause?.code || e.code || '';
+}
+// API descriptions, JSON parser messages and stacks can contain echoed payloads.
+function tgStatus(result) {
+  return Number.isSafeInteger(result?.error_code) ? result.error_code : 'unknown';
+}
+function tgNetworkFailure(error) {
+  const code = netErrCode(error);
+  return NET_RETRYABLE.has(code) ? code : 'request failed';
 }
 // sendMessage/sendPhoto/... 不是幂等的：只有"连接都没建立"才敢重试。
 function isIdempotentTgMethod(method) {
@@ -568,20 +577,15 @@ async function fetchTg(method, init) {
 }
 
 async function tgCall(method, payload) {
+  // 2026-11-30：所有出站消息统一过一遍非法字符清洗（孤立代理项/NUL 会让
+  // Telegram 报 "text must be encoded in UTF-8"，整条消息静默丢失）。
+  payload = sanitizeTgValue(payload);
   // 列表等 Rich Message 统一切到 Telegram 原生 sendRichMessage；旧客户端由文本字段回退。
   if (method === 'sendMessage' && payload?.rich_message) {
     const { text, parse_mode, disable_web_page_preview, ...richPayload } = payload;
     return tgCall('sendRichMessage', richPayload);
   }
-  // 普通回复统一挂底部键盘（保持功能入口常驻）；带 inline 按钮的消息不受影响，
-  // 若某条消息自带 reply_markup 则尊重之。
-  if (method === 'sendMessage' && payload?.skipKbRefresh) {
-    const { skipKbRefresh, ...cleanPayload } = payload;
-    payload = cleanPayload;
-  }
-  // 内联按钮消息不再逐条补发“键盘已更新”。旧逻辑会让列表页、详情页、报告页
-  // 每发一条消息就再发一条提示，连续操作时用户会不断看到刷新消息。
-  // 常驻键盘只在进程启动时给近期用户刷新一次，普通业务消息保持安静。
+  // 键盘由用户主动打开菜单时随回复发送，不另发刷新提示。
   // 文件类接口走 multipart（JSON 无法发送二进制）
   if (payload && (payload.document || payload.photo) && typeof FormData !== 'undefined') {
     const fd = new FormData();
@@ -603,7 +607,7 @@ async function tgCall(method, payload) {
       });
       return await r.json();
     } catch (e) {
-      console.error('tgCall(multipart):', netErrCode(e) || e.message);
+      console.error('tgCall(multipart):', tgNetworkFailure(e));
       return { ok: false };
     }
   }
@@ -618,11 +622,11 @@ async function tgCall(method, payload) {
     // Telegram 的 API 错误以前被静默吞掉，排障时看不到线索。
     // 例外：「message is not modified」是重复点同一按钮的正常现象，不计为错误。
     if (j && j.ok === false && !/not modified/i.test(j.description || '')) {
-      console.error(`tg ${method} failed: ${j.error_code} ${j.description || ''}`.slice(0, 220));
+      console.error(`tg ${method} failed: ${tgStatus(j)}`);
     }
     return j;
   } catch (e) {
-    console.error(`tg ${method}:`, netErrCode(e) || e.message);
+    console.error(`tg ${method}:`, tgNetworkFailure(e));
     return { ok: false };
   }
 }
@@ -774,6 +778,8 @@ function noticeKindOf(raw) {
   return noticeTextKind(head);
 }
 function noticeTextKind(t) {
+  // 2026-12-24：源站限流公告（429 正文）「订阅拉取已暂停，请在北京时间 … 后重试」
+  if (/订阅拉取已暂停|请在北京时间[^\n]{0,30}后重试/.test(t)) return 'rate-limited';
   if (/(套餐|订阅|服务|账号|会员)[^\n。]{0,14}(已)?(到期|过期|失效)|有效期已过|服务已终止|停止服务/i.test(t)) return 'expired-notice';
   if (/(流量|额度)[^\n。]{0,14}(已)?(用尽|用完|耗尽)|超出(套餐)?流量|流量超额/i.test(t)) return 'drained-notice';
   if (/(设备数|设备数量|设备限制|并发|同时在线)[^\n。]{0,16}(超|限制|上限|超出)/i.test(t)) return 'device-limit';
@@ -782,8 +788,10 @@ function noticeTextKind(t) {
 }
 // 连续失败多少次才把「地址不可达」升级为确认失效（防止源站抖一下就误判）
 const HEALTH_HARD_STREAK = 3;
-// 403 要连续 10 次且 7 天内没成功过才算确认失效（源站常临时封 IP/UA）
-const HEALTH_403_STREAK = 10;
+// 403 要连续 3 次且 7 天内没成功过才算确认失效。
+// 2026-12-05：原值 10，七种 UA 全被源站 403 的订阅（色色小站）连败到 6~7 次就再
+// 也涨不上去（刷新会重置计数），永远停在「待确认」，用户删不掉 → 降到 3，与 404 同级。
+const HEALTH_403_STREAK = 3;
 const HEALTH_403_DAYS = 7;
 // 已过期超过 7 天才进一键删除（续费后机场通常当天就恢复）
 const HEALTH_EXPIRED_DAYS = 7;
@@ -883,6 +891,10 @@ async function assertFetchTarget(rawUrl) {
     throw new Error(`blocked scheme: ${u.protocol}`);
   }
   if (fetchTargetAllowlisted(u)) return u;
+  // 本机 Sub-Store（SS 一般是 127.0.0.1:8789）是自家后端，不是 SSRF 目标。
+  // 2026-12-04：之前本地导入/合集靠 SS 转换取节点，裸 fetch 被守卫拦成
+  // 「blocked internal target: 127.0.0.1」。这里只放行 SS 的 origin，别的一律照拦。
+  try { if (SS && new URL(SS).origin === u.origin) return u; } catch {}
   const host = String(u.hostname || '').replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
   if (!host) throw new Error('blocked target: empty host');
   if (host === 'localhost' || host.endsWith('.localhost')
@@ -932,6 +944,49 @@ async function readBodyCapped(res, maxBytes = FETCH_MAX_BYTES) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+// ── 2026-12-24 订阅抓取代理（SUB_FETCH_PROXY）──────────────────────────
+// 背景：源站按出口 IP 封云服务器（Oracle AS31898 返回 403「当前网络不允许拉取订阅」），
+// 本机 VPS 直连拿不到正文。设 SUB_FETCH_PROXY=http://<允许的出口>:<port> 后，
+// 只有订阅抓取（guardedFetchText）走 HTTP CONNECT 代理，Sub-Store / Telegram 等不受影响。
+const SUB_FETCH_PROXY = (process.env.SUB_FETCH_PROXY || '').trim();
+
+function proxyHttpsGet(urlStr, headers, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let pp;
+    try { const p = new URL(SUB_FETCH_PROXY); pp = { host: p.hostname, port: Number(p.port) || 80 }; }
+    catch { return reject(new Error('bad SUB_FETCH_PROXY')); }
+    const u = new URL(urlStr);
+    const port = Number(u.port) || 443;
+    let done = false;
+    const fail = (e) => { if (!done) { done = true; clearTimeout(timer); reject(e); } };
+    const timer = setTimeout(() => fail(new Error('timeout')), timeoutMs);
+    const creq = http.request({ host: pp.host, port: pp.port, method: 'CONNECT',
+      path: `${u.hostname}:${port}`, headers: { host: `${u.hostname}:${port}` } });
+    creq.on('connect', (cres, socket) => {
+      if (cres.statusCode !== 200) { socket.destroy(); return fail(new Error('proxy CONNECT ' + cres.statusCode)); }
+      const tlsSock = tls.connect({ socket, servername: u.hostname });
+      const req2 = http.request({
+        host: u.hostname, port, path: (u.pathname || '/') + (u.search || ''),
+        method: 'GET', headers: headers || {}, createConnection: () => tlsSock,
+      }, (res2) => {
+        const chunks = [];
+        res2.on('data', (c) => chunks.push(c));
+        res2.on('end', () => {
+          if (done) return;
+          done = true; clearTimeout(timer);
+          resolve({ res: { status: res2.statusCode, ok: res2.statusCode >= 200 && res2.statusCode < 300,
+            headers: { get: (k) => res2.headers[String(k).toLowerCase()] || null } },
+            text: Buffer.concat(chunks).toString('utf8') });
+        });
+      });
+      req2.on('error', fail);
+      req2.end();
+    });
+    creq.on('error', fail);
+    creq.end();
+  });
+}
+
 // 受控抓取：逐跳校验 + 限跳数 + 总超时 + 字节上限。返回 { res, text, finalUrl }。
 async function guardedFetchText(rawUrl, opts = {}) {
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : FETCH_TIMEOUT;
@@ -943,6 +998,10 @@ async function guardedFetchText(rawUrl, opts = {}) {
     await assertFetchTarget(target);            // 每一跳都重新校验，不只第一跳
     const left = deadline - Date.now();
     if (left <= 0) throw new Error('timeout');
+    if (SUB_FETCH_PROXY && /^https:\/\//i.test(target)) {
+      const pr = await proxyHttpsGet(target, headers, left);
+      return { res: pr.res, text: pr.text, finalUrl: target };
+    }
     const res = await fetch(target, {
       headers,
       redirect: 'manual',                       // 自己跟，才能逐跳校验落点
@@ -958,6 +1017,25 @@ async function guardedFetchText(rawUrl, opts = {}) {
     return { res, text, finalUrl: target };
   }
   throw new Error('too many redirects');
+}
+
+// ── 2026-12-24 订阅源站限流（HTTP 429 + Retry-After）────────────────────
+// 实测 session.monikacloud.net：同一订阅 token 30 分钟内成功 4 次 → 429 + retry-after(≈1790s)
+// + 正文「订阅拉取已暂停，请在北京时间 2026-12-24 15:04:07 后重试。已导入的节点配置仍可使用。」
+// 换 UA、换出口 IP 都是同一个解锁时刻（按 token 的全局冷却，重复打不延长锁定）。
+// 旧逻辑把 429 当「可换 UA 重试」→ 一次失败连打 5 个 UA；自动刷新继续撞。
+// 这里记下解锁时刻：到点前 fetchFlow 直接返回 429，一个请求都不发。
+const RATE_LIMIT_UNTIL = new Map();   // url -> unix 秒
+
+function rateLimitRemember(url, until) {
+  const u = Number(until) || 0;
+  if (!(u > 0)) return;
+  const prev = RATE_LIMIT_UNTIL.get(url) || 0;
+  if (u > prev) RATE_LIMIT_UNTIL.set(url, u);
+}
+function rateLimitRemaining(url) {
+  const until = RATE_LIMIT_UNTIL.get(url) || 0;
+  return Math.max(0, Math.ceil(until - Date.now() / 1000));
 }
 
 // 直接抓订阅响应头拿流量(不依赖 Sub-Store，最快)
@@ -982,6 +1060,17 @@ async function fetchFlowOnce(link, timeoutMs = FETCH_TIMEOUT, ua = SUB_UA) {
       // 只留前 4KB，足够判定又不把 DB 撑大。
       out.bodyHint = String(_bodyText || '').slice(0, 4000);
       out.notice = noticeKindOf(out.bodyHint);
+      // 2026-12-24：429 + Retry-After → 记下解锁时刻（秒）；正文是限流公告时打标签
+      if (r.status === 429) {
+        const ra = Number(r.headers.get('retry-after'));
+        if (Number.isFinite(ra) && ra > 0) {
+          out.retryAfter = Math.floor(ra);
+          out.rateLimitUntil = Math.floor(Date.now() / 1000) + out.retryAfter;
+        }
+        if (!out.notice && /订阅拉取已暂停|请在北京时间/.test(out.bodyHint)) out.notice = 'rate-limited';
+      }
+      // 2026-12-24：按出口 IP 封云服务器（403「当前网络不允许拉取订阅」）→ 换 UA 无用
+      if (r.status === 403 && /当前网络不允许拉取订阅|请关闭云服务器代理/.test(out.bodyHint || '')) out.errKind = 'dc_blocked';
       return out;
     }
     const h = r.headers;
@@ -1201,6 +1290,14 @@ async function fetchWithUaRotation(link, timeoutMs = FETCH_TIMEOUT, uas = SUB_UA
     if (isDeadTokenResponse(r.status, bodyText)) {
       return { ...r, ok: false, deadToken: true, ua, errKind: 'dead_token' };
     }
+    // 2026-12-24：云服务器 IP 被封（403）与 UA 无关，换 UA 只会多打 4 次
+    if (r.errKind === 'dc_blocked') return { ...r, ok: false, ua, errKind: 'dc_blocked' };
+    // 2026-12-24：429 + Retry-After 是整条订阅的 token 级全局冷却（换 UA 一样 429），
+    // 立刻记下解锁时刻并停止轮询，别再白打剩下 4 个 UA。
+    if (r.rateLimitUntil) {
+      rateLimitRemember(link, r.rateLimitUntil);
+      return { ...r, ok: false, ua, errKind: 'rate_limited' };
+    }
     last = { ...r, ua };
     // 5xx / 网络错误 / CF 挑战 -> 换下一个 UA 继续。
     // 其它 4xx（400/404 等）通常与 UA 无关，直接返回。
@@ -1214,6 +1311,10 @@ async function fetchWithUaRotation(link, timeoutMs = FETCH_TIMEOUT, uas = SUB_UA
 
 function flowRetriable(f) {
   if (!f) return true;
+  // 2026-12-24：429 + Retry-After 的冷却期内换 UA 无意义，直接返回首份结果
+  if (f.rateLimitUntil) return false;
+  // 2026-12-24：云服务器 IP 被封，换 UA 没用
+  if (f.errKind === 'dc_blocked') return false;
   // 2026-11-11 SB-55：主 UA 直接返回「2xx 但全占位」时也必须进 UA 轮询，
   // 否则 fetchFlow 的快路径直接 return，占位守卫根本没机会跑。
   if (flowPlaceholderOnly(f)) return true;
@@ -1230,11 +1331,21 @@ function flowRetriable(f) {
 }
 
 async function fetchFlow(link, timeoutMs = FETCH_TIMEOUT) {
+  // 2026-12-24：冷却期内直接返回 429，一个请求都不发。
+  const _rlLeft = rateLimitRemaining(link);
+  if (_rlLeft > 0) {
+    return { ok: false, status: 429, err: 'HTTP 429', errKind: 'rate_limited',
+      retryAfter: _rlLeft, rateLimitUntil: Math.floor(Date.now() / 1000) + _rlLeft,
+      notice: 'rate-limited' };
+  }
   const primary = fetchFlowOnce(link, timeoutMs, SUB_UA);
   const settled = primary
     .then((r) => ({ slow: false, r }))
     .catch((e) => ({ slow: false, r: { ok: false, err: 'fetch failed: ' + String((e && e.message) || e) } }));
   const first = await Promise.race([settled, sleep(SUB_UA_SLOW_MS).then(() => ({ slow: true }))]);
+  // 2026-12-24：主 UA 就撞到 429+Retry-After → 立刻记下解锁时刻
+  // （走快路径直接 return 时不会进 fetchWithUaRotation，那里记不到）
+  if (!first.slow && first.r && first.r.rateLimitUntil) rateLimitRemember(link, first.r.rateLimitUntil);
   if (!first.slow && !flowRetriable(first.r)) return first.r;
   // 2026-11-08：备用路径从「单一 FALLBACK_SUB_UA」升级为「UA 轮询」。
   // 实测 curl/8.14.1 对部分源站反而是 403，真实客户端 UA 才稳。
@@ -1256,6 +1367,8 @@ function mergeFlowMetadata(previous, incoming) {
       errKind: incoming?.errKind,
       errCode: incoming?.errCode,
       notice: incoming?.notice,
+      retryAfter: incoming?.retryAfter,
+      rateLimitUntil: incoming?.rateLimitUntil,
       bodyHint: incoming?.bodyHint ? String(incoming.bodyHint).slice(0, 1000) : undefined,
       checkedAt: Date.now(),
       preserved: true,
@@ -1269,6 +1382,8 @@ function mergeFlowMetadata(previous, incoming) {
     errKind: undefined,
     errCode: undefined,
     notice: undefined,
+    retryAfter: undefined,
+    rateLimitUntil: undefined,
     bodyHint: undefined,
     status: incoming.status,
     checkedAt: Date.now(),
@@ -1583,6 +1698,10 @@ function isFakeUri(u) {
 function errorEvidenceKindOf(err, bodyHint) {
   const t = String(bodyHint || '').toLowerCase().slice(0, 1024);
   if (!t) return '';
+  // 2026-12-24：中文限流正文（「订阅拉取已暂停，请在北京时间 … 后重试」）
+  if (t.includes('订阅拉取已暂停') || t.includes('请在北京时间')) return 'rate_limited';
+  // 2026-12-24：按出口 IP 封云服务器（实测 Oracle AS31898 → 403，香港家宽 / dedirock 正常）
+  if (t.includes('当前网络不允许拉取订阅') || t.includes('请关闭云服务器代理')) return 'dc_blocked';
   if (t.includes('token is error') || t.includes('token is expired') || t.includes('invalid token')) return 'token_error';
   if (t.includes('account has been disabled') || t.includes('account is disabled') || t.includes('account has been suspended')) return 'account_disabled';
   if (t.includes('just a moment') || t.includes('cf-mitigated') || t.includes('challenge-platform') || t.includes('cf_chl_') || t.includes('attention required')) return 'cf_challenge';
@@ -1594,6 +1713,8 @@ const ERROR_EVIDENCE_LABELS = {
   account_disabled: '源站明确返回：账号已被停用',
   cf_challenge: '源站返回 Cloudflare 人机验证（换 UA 或稍后可恢复）',
   waf_blocked: '源站 WAF 拒绝访问（IP 或地区限制，可能临时）',
+  rate_limited: '源站限流：订阅拉取已暂停（到点自动恢复）',
+  dc_blocked: '源站禁止云服务器 IP 拉取订阅（当前网络不允许拉取订阅，需换出口）',
 };
 function noticeSuffixOf(s) {
   const f = s && s.flow;
@@ -1609,7 +1730,7 @@ function subHealth(s) {
   const f = s?.flow;
   if (!f) return { cat: 'unknown', why: '尚未刷新' };
   const streak = Number(f.failStreak) || 0;
-  const lastOk = Number(f.lastOkAt) || 0;
+  const lastOk = Number(f.lastOkAt) || Number(f.lastOk) || 0; // lastOkAt 是现行字段，lastOk 兼容旧数据/旧测试
   const since = lastOk ? ` · 上次成功 ${agoText(lastOk)}` : '';
   const times = streak > 1 ? ` · 连续 ${streak} 次失败` : '';
 
@@ -1640,12 +1761,11 @@ function subHealth(s) {
     if (notice === 'drained-notice') return { cat: 'drained', why: '源站公告：流量已用尽' + since };
     if (notice === 'device-limit') return { cat: 'suspect', why: '源站公告：设备数/并发超限' + since };
     if (notice === 'maintenance') return { cat: 'temporary', why: '源站维护/暂停服务' + since };
+    if (notice === 'rate-limited') return { cat: 'temporary', why: '源站限流：订阅拉取已暂停，到点自动恢复' + since };
     if (notice === 'challenge') return { cat: 'suspect', why: '被 CDN 人机验证拦截（不是订阅失效）' + since };
-    if (notice === 'html') return { cat: 'suspect', why: '返回的是网页而不是订阅正文' + since };
+    // 2026-12-05: 403/404/502 等 HTTP 错误页本身就是 HTML，notice=html 会把状态码吞掉，
 
-    // 2026-11-15：源站正文已明确写「令牌失效 / 账号被停用」时，换 UA、换客户端都救不回来
-    // （6 种 UA 实测均同结论），直接判 hard 进一键删除，不再挂在「疑似失效」里空等。
-    // 与 Python bot 的 HARD_EVIDENCE 同一口径。
+    // 令牌失效 / 账号停用是源站级 hard 证据，不是存量节点全死的证据。
     const _ev = errorEvidenceKindOf(err, f.bodyHint);
     if (_ev === 'token_error' || _ev === 'account_disabled') {
       const _lbl = ERROR_EVIDENCE_LABELS[_ev].replace('源站明确返回：', '');
@@ -1659,14 +1779,31 @@ function subHealth(s) {
     if (status === 401) return { cat: 'suspect', why: 'HTTP 401：认证失败，需核对令牌' + evidence + since };
     if (status === 403) {
       const okRecent = lastOk && Date.now() - lastOk < HEALTH_403_DAYS * 864e5;
-      const hard = streak >= HEALTH_403_STREAK && !okRecent;
+      // 2026-12-05：原条件 streak>=10 且 7 天内没成功过，七种 UA 全 403 的源站
+      // （如色色小站）连续失败 6~7 次就已经判死，却一直显示「待确认·可能临时」，
+      // 用户既等不到 hard 也删不掉。改为：7 天内没成功过 + 连败 >= HEALTH_403_STREAK(3)
+      // 即确认失效；近 7 天成功过就按临时处理（源站偶发/换 IP 误伤）。
+      const neverRecent = !okRecent;
+      const hard = !!(neverRecent && streak >= HEALTH_403_STREAK);
+      const whyHard = lastOk
+        ? `HTTP 403：源站持续拒绝访问（已连续 ${streak} 次，上次成功 ${agoText(lastOk)}，${HEALTH_403_DAYS} 天内没有成功过）`
+        : `HTTP 403：源站持续拒绝访问（已连续 ${streak} 次，从未成功过）`;
       return {
         cat: 'suspect', hard,
-        why: 'HTTP 403：源站拒绝访问' + (hard ? `，已连续 ${streak} 次且 ${HEALTH_403_DAYS} 天内未成功` : '（IP/UA/设备限制，可能临时）') + evidence + since,
+        why: (hard ? whyHard : 'HTTP 403：源站拒绝访问（IP/UA/设备限制，可能临时）' + times) + evidence + since,
       };
     }
     if (status === 402) return { cat: 'drained', why: 'HTTP 402：额度不足/需要付费' + since };
-    if (status === 429) return { cat: 'temporary', why: 'HTTP 429：被限流，稍后自动恢复' + since };
+    if (status === 429) {
+      // 2026-12-24：有解锁时刻就写出来（f.rateLimitUntil 来自 Retry-After）
+      const _rlUntil = Number(f.rateLimitUntil) || 0;
+      if (_rlUntil * 1000 > Date.now()) {
+        const _rlLeft = Math.ceil(_rlUntil - Date.now() / 1000);
+        const _rlAt = new Date(_rlUntil * 1000).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+        return { cat: 'temporary', why: `HTTP 429：源站限流，${_rlAt} 后自动恢复（还有 ${Math.ceil(_rlLeft / 60)} 分钟）` + since };
+      }
+      return { cat: 'temporary', why: 'HTTP 429：被限流，稍后自动恢复' + since };
+    }
     if (status === 451) return { cat: 'suspect', why: 'HTTP 451：因合规原因不可用' + since };
     if (status >= 500) return { cat: 'temporary', why: `HTTP ${status}：源站故障` + since };
 
@@ -1732,11 +1869,28 @@ function subHealth(s) {
   }
   return { cat: 'ok', why: '' };
 }
+// 2026-12-05：确认失效只升不降。
+// 连续失败计数（failStreak）在部分刷新路径里会被重置（批量刷新从不同字段起算），
+// 导致已经「确认失效」的订阅在下一次刷新后又变回「待确认/暂时失败」，用户反复看到
+// 「连续 2 次失败」却永远删不掉。这里记住被判过硬失败的订阅，直到重新成功或删除
+// 为止都保持 hard，避免硬失败判定随刷新抖动。
+const HARD_DEAD = new Set();
+function rememberHardDead(s, h) {
+  if (!s || !s.name || !h) return h;
+  if (h.cat === 'suspect' && h.hard) { HARD_DEAD.add(s.name); return h; }
+  if (HARD_DEAD.has(s.name)) {
+    const f = s.flow || {};
+    if (f.ok === true && !f.err) { HARD_DEAD.delete(s.name); return h; }
+    // 仍是失败（哪怕这次只算软失败）→ 保持确认失效，原因沿用旧判定
+    return { ...h, cat: 'suspect', hard: true, why: (h.why || '') + ' · 此前已确认失效' };
+  }
+  return h;
+}
 function healthGroups(subs) {
   const g = { valid: [], drained: [], expired: [], failed: [], temporary: [], unknown: [] };
   const map = { ok: 'valid', exhausted: 'drained', expired: 'expired', suspect: 'failed', temporary: 'temporary', unknown: 'unknown' };
   for (const s of subs) {
-    const h = subHealth(s);
+    const h = rememberHardDead(s, subHealth(s));
     g[map[h.cat] || 'unknown'].push({ s, why: h.why, hard: !!h.hard });
   }
   return g;
@@ -1836,9 +1990,16 @@ async function tryChangeSubUrl(cid, sub, newUrl) {
   if (chk.url === String(sub.url || '')) return { ok: false, reason: '新链接与当前链接相同，无需更换' };
   let probe;
   try {
-    probe = await fetchSubscription(chk.url);
+    // 2026-12-01 修复：这里原先调 fetchSubscription()，本模块没有这个函数，
+    // 换链必然抛 ReferenceError → 用户看到"新链接验证失败：fetchSubscription is not defined"，
+    // 旧链接保留但功能整体不可用。fetchNodes() 才是本模块的取节点入口，
+    // 返回 {ts,nodes,err}，正好满足 changeSubUrlSync 对 probe.list/probe.nodes 的取用。
+    probe = await fetchNodes(chk.url);
   } catch (e) {
     return { ok: false, reason: '新链接验证失败：' + short(String(e && e.message || e), 160) };
+  }
+  if (!(probe && Array.isArray(probe.nodes) && probe.nodes.length)) {
+    return { ok: false, reason: '新链接验证失败：' + (probe && probe.err ? short(probe.err, 160) : '未解析到可用节点') };
   }
   const r = changeSubUrlSync(sub, newUrl, probe);
   if (!r.ok) return r;
@@ -1920,48 +2081,211 @@ function refreshConfirmPayload(cid) {
   };
 }
 
-// 可删目标：确认失效（hard）+ 真耗尽（drained.hard，还有节点但余 0）。
-// 软耗尽（无节点/解析失败）只提示，不进一键删除。
-function deletableGroups(g) {
+// hard 描述源站/套餐，并不描述缓存节点的连通性。当前体检没有逐节点全量复核，
+// 保留旧导出给调用方，但这些分组没有任何批删资格（包括无缓存、抽样失败）。
+function deletableGroups() { return []; }
+function healthReviewText(cid, g) {
   return [
-    ...g.failed.filter((x) => x.hard),
-    ...g.drained.filter((x) => x.hard),
-    ...g.expired.filter((x) => x.hard),
-  ];
-}
-function healthPanelPayload(cid) {
-  const remote = subsOf(cid).filter(s => s.url && !s.local && !s.bundle);
-  const g = healthGroups(remote);
-  const lines = ['🩺 <b>订阅体检</b> · ' + remote.length + ' 条远程订阅', healthStatsLine(g)];
-  const targets = deletableGroups(g);
-  const det = [
-    failedDetailText(cid, targets, 15, '可删除：确认失效 / 流量耗尽 / 过期超 7 天'),
-    failedDetailText(cid, g.failed.filter((x) => !x.hard), 10, '疑似失效（需人工确认，不进一键删除）'),
+    failedDetailText(cid, [...g.failed, ...g.drained, ...g.expired], 15, '待复核（已保留订阅）'),
     healthPendingText(cid, g),
-  ].filter(Boolean).join(String.fromCharCode(10, 10));
-  if (det) lines.push('', det);
-
-  if (targets.length) {
-    lines.push('', `是否从订阅列表中删除这 ${targets.length} 条（确认失效 / 流量耗尽 / 过期超 7 天）？`);
-    const kb = [
-      [
-        { text: `🗑 删除 ${targets.length} 条`, callback_data: 'lf:list:delfailed' },
-        { text: '🔄 暂不删除', callback_data: 'lf:list:keepfailed' },
-      ],
-      [{ text: '📋 订阅列表', callback_data: 'lp:list:1' }],
-    ];
-    return {
-      parse_mode: 'HTML', disable_web_page_preview: true,
-      text: lines.join('\n'),
-      reply_markup: { inline_keyboard: kb },
-    };
+  ].filter(Boolean).join('\n\n');
+}
+// 2026-12-04 用户要求：体检报告直接给「一键删除」。只收「确认失效」（hard）+
+// 「已过期」两组，占位/网页/403/超时这些疑似项永远不进批删——它们只说明源站这一刻
+// 答得不对，不代表订阅废了。删走的全部进回收站 30 天，可 ♻️ 撤销删除 整批恢复。
+function healthCleanupGroups(cid, g) {
+  const pos = new Map(subsOf(cid).map((s, i) => [s.name, i + 1]));
+  const seen = new Set();
+  const out = [];
+  const push = (list, kind) => {
+    for (const x of list || []) {
+      if (!x || !x.s || seen.has(x.s.name)) continue;
+      seen.add(x.s.name);
+      out.push({ s: x.s, why: x.why || '', kind, no: pos.get(x.s.name) || 0 });
+    }
+  };
+  push((g.failed || []).filter(x => x.hard), 'failed');
+  push(g.expired, 'expired');
+  // 2026-12-04 用户追加：耗尽也废了。只收 hard（有节点、机场只是停流量）；
+  // 「耗尽且无节点」多是正文没解析出节点，可能是假耗尽，留着不动。
+  push((g.drained || []).filter(x => x.hard), 'drained');
+  return out.sort((a, b) => a.no - b.no);
+}
+function healthCleanupNames(g) {
+  const names = new Set();
+  for (const x of (g.failed || []).filter(x => x.hard)) names.add(x.s.name);
+  for (const x of g.expired || []) names.add(x.s.name);
+  for (const x of (g.drained || []).filter(x => x.hard)) names.add(x.s.name);
+  return names;
+}
+// ── 2026-12-25：拉取失败但「存量节点还能连」的订阅 → 不用管（不进体检/更新报告的检查清单）──
+// 与 Python bot 的 sub_alive_ids 同一口径：抽样真连一次（起 mihomo 打延迟 API），连得上就算活。
+function subCachedNodes(sub) {
+  try {
+    if (sub && sub.bundle && Array.isArray(sub.nodes) && sub.nodes.length) return parseNodes(sub.nodes.join('\n'));
+    if (sub && sub.flow && sub.flow.raw) return parseNodes(String(sub.flow.raw));
+    if (sub && Array.isArray(sub.nodes) && sub.nodes.length) return parseNodes(sub.nodes.join('\n'));
+  } catch {}
+  return [];
+}
+// 抽样最多 limit 个节点，起一次 mihomo 真连；返回能连上的个数
+async function probeNodesAlive(nodes, opts = {}) {
+  const limit = Math.max(1, Math.min(16, Number(opts.limit) || 10));
+  const timeoutMs = Math.max(800, Number(opts.timeoutMs) || 2500);
+  const list = (nodes || []).filter((n) => n && n.server && Number(n.port));
+  if (!list.length) return 0;
+  const pick = [];
+  const step = Math.max(1, Math.floor(list.length / limit));
+  for (let i = 0; i < list.length && pick.length < limit; i += step) pick.push(list[i]);
+  let entries = [];
+  try { entries = splitProxyEntries(extractProxiesSection(clashYamlFromNodes(pick))); } catch {}
+  if (!entries.length) return 0;
+  const items = entries.slice(0, limit).map((t, i) => {
+    const nm = `a${i + 1}`;
+    let text = renameProxyEntry(t, nm);
+    // 与 speedTestEntry 同：强制 skip-cert-verify（自签/过期证书的机场节点也能测）
+    const m = text.match(/["']?skip-cert-verify["']?\s*:\s*(?:true|false)/i);
+    if (m) text = text.replace(/["']?skip-cert-verify["']?\s*:\s*(?:true|false)/gi, 'skip-cert-verify: true');
+    else {
+      const cut = text.replace(/\s*$/, '');
+      const brace = cut.lastIndexOf('}');
+      text = brace > 0 ? cut.slice(0, brace) + ',skip-cert-verify: true' + cut.slice(brace) : cut + '\n    skip-cert-verify: true';
+    }
+    return { name: nm, text };
+  });
+  const apiPort = await pickSpeedPort();
+  const mixPort = 17890 + Math.floor(Math.random() * 60);
+  const dir = fs.mkdtempSync('/tmp/substore-alive-');
+  const cfgPath = `${dir}/config.yaml`;
+  let proc = null;
+  try {
+    fs.writeFileSync(cfgPath, buildSpeedConfig(mixPort, apiPort, items.map((x) => x.text).join('\n')));
+    const v = await runMihomoTest(cfgPath);
+    if (!v.ok) return 0;
+    proc = spawn(MIHOMO_BIN, ['-d', dir, '-f', cfgPath], { stdio: ['ignore', 'ignore', 'ignore'] });
+    const up = await waitMihomo(apiPort, 10000);
+    if (!up) return 0;
+    const hits = await mapPool(items, 6, async (it) => ((await probeDelay(apiPort, it.name, timeoutMs)).delay ? 1 : 0));
+    return hits.reduce((a, b) => a + b, 0);
+  } finally {
+    try { proc && proc.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { proc && proc.kill('SIGKILL'); } catch {} }, 600).unref?.();
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
-  
-  // 没有疑似失效订阅，显示正常统计
-  const kb = [
-    [{ text: '🔄 更新订阅', callback_data: 'lf:list:refresh' }],
-    [{ text: '📋 订阅列表', callback_data: 'lp:list:1' }],
-  ];
+}
+// 这批失败订阅里，存量节点还能连上的名字集合（并发 2，整体预算 budgetMs）
+let aliveProbeFn = null; // 测试注入：async (nodes, sub) => alive 数
+function setAliveProbe(fn) { aliveProbeFn = fn; }
+async function aliveIgnoreNames(subs, opts = {}) {
+  const ignored = new Set();
+  const list = (subs || []).filter((s) => s && s.name);
+  if (!list.length) return ignored;
+  const deadline = Date.now() + (Number(opts.budgetMs) || 120000);
+  const probe = opts.probe || aliveProbeFn || probeNodesAlive;
+  await mapPool(list, 2, async (s) => {
+    if (Date.now() > deadline) return;
+    const nodes = subCachedNodes(s);
+    if (!nodes.length) return;
+    try {
+      const n = await probe(nodes, s);
+      if (n > 0) ignored.add(s.name);
+    } catch {}
+  });
+  return ignored;
+}
+// 把「有活节点」的订阅从各失败分组里摘掉；返回 { g, ignored }
+async function applyAliveIgnore(g, opts = {}) {
+  const cand = [
+    ...(g.failed || []), ...(g.temporary || []), ...(g.unknown || []),
+    ...(g.expired || []), ...(g.drained || []),
+  ].map((x) => x && x.s).filter(Boolean);
+  const ignored = await aliveIgnoreNames(cand, opts);
+  if (!ignored.size) return { g, ignored };
+  const out = {};
+  for (const k of Object.keys(g)) out[k] = (g[k] || []).filter((x) => !ignored.has(x && x.s && x.s.name));
+  return { g: out, ignored };
+}
+const aliveIgnoredNote = (n) => `<i>另有 ${n} 条拉取失败，但存量节点仍可连接，已忽略（不用管）。</i>`;
+const HEALTH_RETAIN_NOTE = '体检只检查源站和套餐，未证实存量节点全部失效。疑似失效/暂时失败不会进一键删除；删除的订阅进回收站 30 天，可整批恢复。';
+// 真正的批量删除：先整批进回收站，再从列表/短码/Sub-Store 摘掉。
+// 键用 DB.codes 的短码（体检/报告里渲染的编号是列表序号，删完会整体位移，不能当键）。
+async function purgeSubs(cid, subs) {
+  const list = (subs || []).filter(Boolean);
+  if (!list.length) return { n: 0, left: subsOf(cid).length };
+  for (const s of list) {
+    const code = s.code || (DB.codes && Object.keys(DB.codes).find(k => {
+      const v = DB.codes[k];
+      return v && v.kind === 'sub' && v.name === s.name && String(v.cid) === String(cid);
+    }));
+    pushTrash(cid, s, code || '');
+  }
+  const names = new Set(list.map(s => s.name));
+  setSubs(cid, subsOf(cid).filter(s => !names.has(s.name)));
+  for (const s of list) {
+    unbindCode(s);
+    if (s.name) await ssJson(`/api/sub/${encodeURIComponent(s.name)}`, { method: 'DELETE' }).catch(() => {});
+  }
+  invalidateDlCache('purge');
+  return { n: list.length, left: subsOf(cid).length };
+}
+function cleanupAskPayload(cid, g) {
+  const rows = healthCleanupGroups(cid, g);
+  if (!rows.length) return null;
+  const lines = ['🗑 <b>确认一键删除</b> · ' + rows.length + ' 条'];
+  for (const r of rows.slice(0, 20)) {
+    lines.push('<code>' + String(r.no).padStart(2, '0') + '</code> ' + (r.kind === 'failed' ? '⛔ ' : r.kind === 'drained' ? '🚫 ' : '❌ ')
+      + esc(short(subTitle(r.s), 20)) + ' · <i>' + esc(short(r.why + noticeSuffixOf(r.s), 40)) + '</i>');
+  }
+  if (rows.length > 20) lines.push('… 其余 ' + (rows.length - 20) + ' 条一并删除');
+  lines.push('', '<i>只删「确认失效」「已过期」「确认耗尽」，疑似失效/暂时失败/耗尽无节点一律保留。删除的订阅进回收站 30 天，可 ♻️ 撤销删除 整批恢复。</i>');
+  return {
+    parse_mode: 'HTML', disable_web_page_preview: true,
+    text: lines.join('\n'),
+    reply_markup: { inline_keyboard: [
+      [{ text: '✅ 确认删除 ' + rows.length + ' 条', callback_data: 'lf:list:healthdelok' }],
+      [{ text: '❌ 取消', callback_data: 'lf:list:health' }],
+    ] },
+  };
+}
+async function healthCleanupDo(q, cid, mid) {
+  const remote = subsOf(cid).filter(s => s.url && !s.local && !s.bundle);
+  // 2026-12-25：有活节点的不删（与体检面板同一口径，防止确认页之后节点复活/漏过滤）
+  const g = (await applyAliveIgnore(healthGroups(remote))).g;
+  const rows = healthCleanupGroups(cid, g);
+  if (!rows.length) {
+    if (q && q.id) await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '没有可删除的订阅' });
+    return editMsg(cid, mid, await healthPanelPayload(cid));
+  }
+  const r = await purgeSubs(cid, rows.map(x => x.s));
+  if (q && q.id) await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '已删除 ' + r.n + ' 条' });
+  const shown = rows.slice(0, 15).map(x => esc(short(subTitle(x.s), 20))).join('、');
+  return editMsg(cid, mid, {
+    parse_mode: 'HTML', disable_web_page_preview: true,
+    text: '🗑 <b>已删除 ' + r.n + ' 条</b>\n<blockquote>' + shown + (rows.length > 15 ? '…' : '') + '</blockquote>\n'
+      + '<i>剩余 ' + r.left + ' 条订阅 · 30 天内可点「♻️ 撤销删除」整批恢复</i>',
+    reply_markup: { inline_keyboard: [
+      [{ text: '♻️ 撤销删除', callback_data: 'undo:list' }],
+      [{ text: '🩺 再体检', callback_data: 'lf:list:health' }],
+      [{ text: '📋 订阅列表', callback_data: 'lp:list:1' }],
+    ] },
+  });
+}
+async function healthPanelPayload(cid) {
+  const remote = subsOf(cid).filter(s => s.url && !s.local && !s.bundle);
+  let g = healthGroups(remote);
+  // 2026-12-25：拉取失败但存量节点还能连 → 不用管（不进待复核/暂时失败/一键删除）
+  const _ai = await applyAliveIgnore(g);
+  g = _ai.g;
+  const lines = ['🩺 <b>订阅体检</b> · ' + remote.length + ' 条远程订阅', healthStatsLine(g)];
+  const det = healthReviewText(cid, g);
+  if (det) lines.push('', det);
+  if (_ai.ignored.size) lines.push('', aliveIgnoredNote(_ai.ignored.size));
+  lines.push('', HEALTH_RETAIN_NOTE);
+  const clean = healthCleanupGroups(cid, g);
+  const kb = [];
+  if (clean.length) kb.push([{ text: '🗑 一键删除 ' + clean.length + ' 条（失效/过期/耗尽）', callback_data: 'lf:list:healthdelask' }]);
+  kb.push([{ text: '🔄 更新订阅', callback_data: 'lf:list:refresh' }]);
+  kb.push([{ text: '📋 订阅列表', callback_data: 'lp:list:1' }]);
   return {
     parse_mode: 'HTML', disable_web_page_preview: true,
     text: lines.join('\n'),
@@ -2117,7 +2441,7 @@ async function addSub(cid, link) {
       let n = 2;
       while (subs.some((x) => x.name === `${name}-${n}`)) n++;
       finalName = `${name}-${n}`;
-      console.warn(`addSub 名称碰撞: name=${name} 已有 ${clash.url.slice(0, 40)} 新 ${link.slice(0, 40)} → 改用 ${finalName}`);
+      console.warn('addSub 名称碰撞：已改用唯一名称');
     }
   }
   const useName = finalName;
@@ -2128,7 +2452,9 @@ async function addSub(cid, link) {
   // 无效订阅不入库，也不修改已有远程注册。
   if (isInvalid(flow)) {
     const why = flow.err === 'empty body' ? '返回内容为空'
-      : `无法访问（${esc(flow.err || '未知错误')}）`;
+      : (flow.rateLimitUntil
+        ? `源站限流，拉取已暂停（北京时间 ${new Date(flow.rateLimitUntil * 1000).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })} 后可重试）`
+        : `无法访问（${esc(flow.err || '未知错误')}）`);
     return {
       text: [
         `❌ <b>订阅无效，已自动丢弃</b>`,
@@ -2156,6 +2482,9 @@ async function addSub(cid, link) {
     };
   }
 
+  // 2026-12-18：统一命名要带服务商 → 入库前顺手查一遍 ASN（DNS + ip-api 批量，失败不影响添加）
+  await warmProviders(parseNodes(flow.raw || '')).catch(() => 0);
+
   // 验证成功后才更新 Sub-Store 注册。
   if (clash && normSubUrl(clash.url) === normSubUrl(link)) {
     await ssJson(`/api/sub/${encodeURIComponent(useName)}`, { method: 'DELETE' });
@@ -2177,7 +2506,7 @@ async function addSub(cid, link) {
       headers: { 'content-type': 'application/json' },
       body: regBody,
     });
-    if (reg.status !== 'success') console.error('addSub 注册重试仍失败:', JSON.stringify(reg).slice(0, 200));
+    if (reg.status !== 'success') console.error('addSub 注册重试仍失败');
   }
   if (reg.status !== 'success' && reg.status !== undefined) regOk = false;
 
@@ -2189,7 +2518,7 @@ async function addSub(cid, link) {
   const list = subs.filter(s => normSubUrl(s.url) !== normSubUrl(link));
   // ⚠️ 必须用 useName（可能是碰撞后加了后缀的名字），否则 DB 记录的名字
   // 与 Sub-Store 里注册的名字不一致，后续删改/刷新会找不到条目。
-  const item = { name: useName, url: link, title, flow, ts: Date.now() };
+  const item = { name: useName, url: link, title, flow, ts: Date.now(), nameUnify: true };
   list.unshift(item);
   bindCode('sub', cid, item);
   setSubs(cid, list);
@@ -2229,6 +2558,10 @@ function flowCardText(f, subName) {
   const out = [];
   const used = (f.upload || 0) + (f.download || 0);
   const st = saneTotal(f);
+  // 2026-12-18 回执卡片对齐参考样式：
+  // 💧 剩 134TB / 134TB 🟢
+  // 🟢 ░░░░░░░░░░ 0%
+  // ⏰ 长期有效
   if (f.unlimited) {
     out.push(`💧 <b>♾ 不限量</b>${used ? ` · 已用 ${hum(used)}` : ''}`);
     out.push(`<i>${f.manual ? '手动设定' : '机场未设流量上限'}</i>`);
@@ -2236,7 +2569,8 @@ function flowCardText(f, subName) {
     const left = Math.max(st - used, 0);
     const pct = Math.min(100, Math.round(used / st * 100));
     const [lft, tot] = humPair(left, st);
-    out.push(`💧 <b>剩 ${lft}</b> / ${tot}  <code>${bar(pct)}</code> ${pct}%`);
+    out.push(`💧 <b>剩 ${lft}</b> / ${tot} ${flowDotOf(f, pct)}`);
+    out.push(`${bar(pct)} ${pct}%`);
   } else if (used) {
     out.push(`💧 已用 <b>${hum(used)}</b> <i>（源站未返回总量）</i>`);
   } else if (f.remainHint) {
@@ -2245,17 +2579,15 @@ function flowCardText(f, subName) {
     out.push(`💧 总量 <b>${f.totalHint}</b>`);
   }
   if (f.never) {
-    out.push('⏰ <b>♾ 长期有效</b> <i>（手动设定）</i>');
+    out.push('⏰ <i>长期有效</i>');
   } else if (f.expire) {
     const d = daysLeft(f.expire);
-    out.push(`⏰ ${date(f.expire)}${d >= 0 ? ` <i>（剩 ${d} 天）</i>` : ' <b>（已过期）</b>'}${f.manual ? ' ✍️' : ''}`);
+    out.push(`⏰ <i>${date(f.expire)}${d >= 0 ? `（剩 ${d} 天）` : '（已过期）'}</i>${f.manual ? ' ✍️' : ''}`);
   } else if (f.expireHint) {
-    out.push(`⏰ 到期 ${esc(f.expireHint)}`);
+    out.push(`⏰ <i>${esc(f.expireHint)}</i>`);
   } else {
     out.push('⏰ <i>长期有效</i>');
   }
-  const shownNodes = subName ? (liveNodeCount(subName, f.nodes) || 0) : f.nodes;
-  if (shownNodes) out.push(`📦 <b>${shownNodes}</b> 个节点`);
   if (!out.length) out.push('ℹ️ <i>源站未提供流量与到期信息</i>');
   return out.join('\n');
 }
@@ -2309,8 +2641,9 @@ async function importLocal(cid, content, titleHint) {
     }
     if (jsonMeta.expire) { flow.expire = jsonMeta.expire; flow.hasInfo = true; }
   }
+  await warmProviders(parseNodes(clean)).catch(() => 0);
   const list = subs.filter(s => s.name !== name);
-  const item = { name, url: '', title, flow, ts: Date.now(), local: true };
+  const item = { name, url: '', title, flow, ts: Date.now(), local: true, nameUnify: true };
   list.unshift(item);
   bindCode('sub', cid, item);
   setSubs(cid, list);
@@ -3175,6 +3508,256 @@ function mapNodesByPath(cid, nodes) {
   return nodes.map((n) => ({ ...n, name: applyPathName(n && n.name, n && n.server, maps) }));
 }
 
+// ── 2026-12-18：节点名统一（🇭🇰 香港 01）──
+// 爸爸要求：后续导入的订阅（addSub / importLocal / 合集 都会打 nameUnify 标）
+// 节点名统一成「国旗 中文地区 两位序号」；bot 显示与导出给客户端的订阅同一套名字。
+// 老订阅没有 nameUnify 标记 → 完全不受影响。
+// 注意：REGION_CN / REGION_RX 在文件后面才定义（const），这里只能在函数里用，别在顶层展开。
+const NODE_REGION_CN_OVERRIDE = { SG: '新加坡', CN: '中国', AE: '阿联酋' };
+function nodeRegionCn(key) {
+  return NODE_REGION_CN_OVERRIDE[key] || REGION_CN[key] || key;
+}
+function unifyRegionKey(name) {
+  const s = String(name || '');
+  if (!s || isPlaceholderNode(s)) return '';
+  // 地区关键词优先（「🇨🇳 台湾 01」这种旗子与地名不一致的，按地名算）
+  for (const [key, cjk, rx] of REGION_RX) {
+    if (cjk.some((w) => s.includes(w)) || (rx && rx.test(s))) return key;
+  }
+  return flagKey(s) || '';
+}
+// 输入节点数组 → { nodes: 改名后的节点, pairs: [{old, nw}]（给 URI fragment 同步用） }
+// 占位/公告/官网节点（不是真节点）不改名、不占编号
+function isUnifySkipName(name) {
+  const s = cleanName(name);
+  if (!s) return true;
+  if (isPlaceholderNode(s)) return true;
+  if (NODE_BANNER_NAME_RX.test(s)) return true;
+  if (SITE_NODE_RX.test(s)) return true;
+  return false;
+}
+function unifyNodeNames(nodes) {
+  const counts = new Map();
+  const pairs = [];
+  const out = (nodes || []).map((n) => {
+    const old = String((n && n.name) || '');
+    if (isUnifySkipName(old)) {
+      pairs.push({ old: cleanName(old), nw: old });
+      return n;
+    }
+    const key = regionKeyOfNode(old, n);
+    const cn = key ? nodeRegionCn(key) : '其他';
+    // flagKey() 返回的是两位字母码（如 HK），要转成国旗 emoji
+    const fk = flagKey(old);
+    // 2026-12-20：地区键优先于原旗标（原节点名「🇩🇪 新加坡 …」这类旗标与地名不一致时，按地名定旗）
+    const flag = (key && REGION_FLAG[key]) || (fk && REGION_FLAG[fk]) || '🌐';
+    const ck = key || 'XX';
+    const seq = (counts.get(ck) || 0) + 1;
+    counts.set(ck, seq);
+    // 服务提供商（ASN 组织短名，如 DMIT）—— 查到了就带上：🇺🇸 美国 DMIT 01
+    const prov = providerOfHost(n && n.server);
+    const provTxt = prov && prov.p ? ` ${prov.p}` : '';
+    const proto = protoLabelOf(n);
+    const protoTxt = proto ? ` ${proto}` : '';
+    const nw = `${flag} ${cn}${provTxt}${protoTxt} ${String(seq).padStart(2, '0')}`;
+    pairs.push({ old: cleanName(old), nw });
+    return { ...(n || {}), name: nw, origName: (n && n.origName) || old, region: regionOf(nw) };
+  });
+  return { nodes: out, pairs };
+}
+// 2026-12-25：统一名形状判定（「🇭🇰 香港 DMIT vless 01」/「🌐 其他 05」）。
+// 测速正文（buildFromSourceNodes）本来就是统一名，再 unify 一次会把服务商/协议抹掉
+// 并重新编号 —— 报告名字与卡片对不上，「删除不可用」按名字也匹配不到。
+const UNIFIED_NAME_RX = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|🌐)\s+\S[^\n]*\s\d{2}$/u;
+function isUnifiedNodeName(name) {
+  return UNIFIED_NAME_RX.test(cleanName(name));
+}
+// 合集「删除不可用」宽松身份指纹：type|server|port|secret|sni。
+// 测速结果来自 Clash 正文（path 被归一化：/vless-argo?ed=2560 → /vless-argo、
+// 627ba572 → /627ba572），和合集里原始 URI 的 path 对不上；sni/uuid 是稳的。
+function looseProxyId(n) {
+  if (!n || !n.server) return '';
+  const secret = n.uuid || n.password || n.cipher || n.method || n.psk || '';
+  return [
+    String(n.type || n.protocol || '').toLowerCase(),
+    String(n.server).toLowerCase(),
+    String(Number(n.port) || ''),
+    String(secret).toLowerCase(),
+    String(n.sni || n.servername || '').trim().toLowerCase(),
+  ].join('|');
+}
+// URL 型合集条目（https://host/path）→ host+path（对齐 mihomo 把 https://… 转成
+// http 代理时写进 server 的 "host/path"）
+function urlHostPathOf(s) {
+  try {
+    const u = new URL(String(s || '').trim());
+    if (!/^https?:$/i.test(u.protocol)) return '';
+    return (u.host + u.pathname.replace(/\/+$/, '')).toLowerCase();
+  } catch { return ''; }
+}
+// 按 old→nw 对照表改 URI 的 #fragment（顺序配对，重名不串）
+function renameUrisByPairs(uris, pairs) {
+  const list = pairs || [];
+  if (!list.length) return uris;
+  const used = new Array(list.length).fill(false);
+  return (uris || []).map((u) => {
+    const s = String(u || '');
+    const i = s.indexOf('#');
+    if (i < 0) return s;
+    let nm = s.slice(i + 1);
+    try { nm = decodeURIComponent(nm); } catch {}
+    nm = cleanName(nm);
+    for (let k = 0; k < list.length; k++) {
+      if (!used[k] && list[k].old === nm) {
+        used[k] = true;
+        return s.slice(0, i) + '#' + encodeURIComponent(list[k].nw);
+      }
+    }
+    return s;
+  });
+}
+// 2026-12-20：聚合全局重编号。各子订阅先各自 unify（都从 01 起号），合并后
+// 「🇯🇵 日本 AWS 01」会来自好几家，被补成 " #2/#3" 后缀，和单订阅/合集样式不一致。
+// 这里按合并后的最终顺序，对每个地区桶整体重排 01、02…，并同步 URI 的 #fragment。
+// 只处理已统一的节点（带 origName）；占位/公告节点保持原名、不占号。
+function renumberAggregateNames(nodes, uris) {
+  const counts = new Map();
+  const pairs = [];
+  const out = (nodes || []).map((n) => {
+    const cur = String((n && n.name) || '');
+    if (!n || !n.origName || isUnifySkipName(cur)) return n;
+    const key = regionKeyOfNode(String(n.origName || cur), n);
+    const cn = key ? nodeRegionCn(key) : '其他';
+    const flag = (key && REGION_FLAG[key]) || '🌐';
+    const ck = key || 'XX';
+    const seq = (counts.get(ck) || 0) + 1;
+    counts.set(ck, seq);
+    const prov = providerOfHost(n.server);
+    const provTxt = prov && prov.p ? ` ${prov.p}` : '';
+    const proto = protoLabelOf(n);
+    const protoTxt = proto ? ` ${proto}` : '';
+    const nw = `${flag} ${cn}${provTxt}${protoTxt} ${String(seq).padStart(2, '0')}`;
+    pairs.push({ old: cleanName(cur), nw });
+    return { ...n, name: nw, region: regionOf(nw) };
+  });
+  return { nodes: out, uris: renameUrisByPairs(uris, pairs) };
+}
+// 取 entry 对应的订阅对象（聚合/不存在返回 null）
+function subOfEntry(entry) {
+  if (!entry || entry.kind !== 'sub') return null;
+  return subsOf(entry.cid).find((x) => x.name === entry.name) || null;
+}
+
+// ── 2026-12-18：节点「服务提供商」（ASN 组织名）──
+// 名字统一成「🇭🇰 香港 DMIT 01」：国旗 + 国家 + 服务商 + 序号
+// 数据：ip-api 的 as 字段（"AS54574 DMIT, Inc."）→ 短名 "DMIT"；缓存 DB.asn[host] = { p, cc, asn, ts }
+const ASN_TTL_MS = 30 * 86400 * 1000;
+function asnCacheOf() { if (!DB.asn || typeof DB.asn !== 'object') DB.asn = {}; return DB.asn; }
+// 2026-12-20：统一命名带上协议类型：{国旗} {国家} {服务商} {协议} {序号}
+function protoLabelOf(n) {
+  let t = String((n && n.type) || '').toLowerCase().trim();
+  if (t === 'hy2') t = 'hysteria2';
+  if (!t || t === 'unknown' || t === '?') return '';
+  return t;
+}
+function providerOfHost(host) {
+  const c = asnCacheOf()[String(host || '').trim().toLowerCase()];
+  // 2026-12-20：p 只是 AS 号（"AS63286"）的旧缓存不算可读服务商 → 当作未查到
+  if (!c || !c.p || /^AS\d+$/i.test(String(c.p))) return null;
+  return Date.now() - Number(c.ts || 0) < ASN_TTL_MS ? c : null;
+}
+// 2026-12-20：名字里认不出地区时，用真实出口国家 / 服务商缓存里的 IP 国家码兜底 → 真国旗 + 真国家
+// 例：「其他 Oracle 14」→ 140.245.93.164 缓存 cc=JP → 🇯🇵 日本 Oracle 14
+function regionKeyOfNode(name, node) {
+  const k = unifyRegionKey(name);
+  if (k) return k;
+  const ec = exitCCOf(node);
+  if (ec && REGION_FLAG[ec]) return ec;
+  const c = asnCacheOf()[String((node && node.server) || '').trim().toLowerCase()];
+  if (c && Date.now() - Number(c.ts || 0) < ASN_TTL_MS) {
+    const cc = String(c.cc || '').toUpperCase();
+    if (REGION_FLAG[cc]) return cc;
+  }
+  return '';
+}
+// 少数大厂的 as 名字太泛（"Data Communication Business Group"）→ 直接给短名
+const ASN_SHORT_OVERRIDE = {
+  AS3462: '中华电信', AS46997: 'BlackMesa', AS400618: 'Prime', AS151407: 'Hytron',
+  AS16509: 'AWS', AS396982: 'Google', AS45102: '阿里云', AS37963: '阿里云',
+  AS2497: 'IIJ', AS7602: 'SPT',
+  AS20473: 'Vultr', AS63949: 'Akamai', AS30058: 'FDCservers', AS31898: 'Oracle',
+  AS63023: 'GTHost', AS202662: 'Hytron', AS16276: 'OVH', AS61112: 'Akile',
+  AS401075: 'Skyspark', AS199524: 'GCore', AS4760: 'HKT', AS53667: 'FranTech',
+  AS23470: 'ReliableSite', AS149513: 'Vertex', AS136258: 'BrainStorm',
+  AS212238: 'Datacamp', AS36352: 'HostPapa', AS63737: 'Vietserver',
+  AS979: 'NetLab', AS48266: 'Catixs', AS9848: 'Sejong', AS142002: 'Scloud',
+  AS63286: 'UTE', AS9304: 'HGC', AS132203: 'Tencent', AS24429: 'Alibaba',
+  AS45899: 'VNPT', AS7552: 'Viettel', AS131428: 'DVTON', AS58807: 'ChinaUnicom',
+  AS13335: 'Cloudflare', AS25820: 'IT7', AS45090: 'Tencent', AS5650: 'Verizon',
+};
+function providerShortOf(geo) {
+  const as = String(geo?.as || '').trim();
+  const asn = (as.match(/AS\d+/i) || [''])[0].toUpperCase();
+  if (asn && ASN_SHORT_OVERRIDE[asn]) return ASN_SHORT_OVERRIDE[asn];
+  let s = as.replace(/^AS\d+\s*/i, '').trim() || String(geo?.org || geo?.isp || '').trim();
+  if (!s) return '';
+  s = s.split(',')[0].trim();
+  s = s.replace(/\.(com|net|org|io|co|jp|cn|info|xyz)$/i, '');
+  s = s.replace(/\b(?:inc|ltd|llc|corp|corporation|limited|company|gmbh|s\.a\.|sas|plc|group|holdings?|technologies|technology|services|network|networks|cloud|hosting|solutions|labs?|communications|telecom)\b\.?/gi, ' ').replace(/\s+/g, ' ').trim();
+  const first = s.split(' ')[0] || '';
+  // 2026-12-20：ip-api 偶尔只给 "AS63286"（无组织名）→ 不是可读服务商名，省略不显示
+  if (/^AS\d+$/i.test(first)) return '';
+  return (first || '').slice(0, 16);
+}
+// 给一批节点查服务商（DNS→IP→ip-api 批量→DB.asn 缓存）。失败不抛错。
+async function warmProviders(nodes) {
+  try {
+    const hosts = [...new Set((nodes || []).map((n) => String(n?.server || '').trim().toLowerCase()).filter(Boolean))];
+    if (!hosts.length) return 0;
+    const cache = asnCacheOf();
+    const miss = hosts.filter((h) => {
+      const c = cache[h];
+      if (!c || Date.now() - Number(c.ts || 0) >= ASN_TTL_MS) return true;
+      if (c.p && !/^AS\d+$/i.test(String(c.p))) return false;   // 已有可读服务商
+      return !c.cc;                                             // 2026-12-20：没服务商也没国家码才算缺
+    }).slice(0, 600);
+    if (!miss.length) return 0;
+    const ipOf = new Map();
+    await Promise.all(miss.map(async (h) => {
+      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(':')) { ipOf.set(h, h); return; }
+      try {
+        const r = await Promise.race([
+          dns.promises.lookup(h, { all: false }),
+          new Promise((res) => setTimeout(() => res(null), 2000)),
+        ]);
+        if (r?.address) ipOf.set(h, r.address);
+      } catch {}
+    }));
+    const ips = [...new Set([...ipOf.values()])];
+    if (!ips.length) return 0;
+    const geo = await ipApiBatch(ips);
+    let n = 0;
+    for (const h of miss) {
+      const ip = ipOf.get(h);
+      const g = ip ? geo.get(ip) : null;
+      if (!g) continue;
+      const p = providerShortOf(g);
+      const cc = String(g.countryCode || '').toUpperCase();
+      // 2026-12-20：p 为空（ip-api 只给 AS 号）也缓存 cc —— 名字兜底要用国家码
+      if (!p && !cc) continue;
+      cache[h] = {
+        p: p || '',
+        cc,
+        asn: (String(g.as || '').match(/AS\d+/i) || [''])[0].toUpperCase(),
+        ts: Date.now(),
+      };
+      n++;
+    }
+    if (n) persist();
+    return n;
+  } catch { return 0; }
+}
+
 // ── 订阅节点过滤（/nf，2026-10-13）──
 // 按关键词剔除订阅内节点：匹配「解码后的节点名」，不分大小写。
 // 数据：DB.nodeFilters[subName] = [关键词...]。
@@ -3278,7 +3861,13 @@ async function collectAggregateUris(entry) {
     let parsed = [];
     if (sub.bundle && sub.nodes?.length) {
       parsed = parseNodes(sub.nodes.join('\n'));
-      const f = filterSubBundle(sub.name, sub.nodes, parsed);
+      let got0 = sub.nodes;
+      if (sub.nameUnify && parsed.length) {
+        const u = unifyNodeNames(parsed);
+        parsed = u.nodes;
+        got0 = renameUrisByPairs(got0, u.pairs);
+      }
+      const f = filterSubBundle(sub.name, got0, parsed);
       return { got: f.got, parsed: f.parsed };
     }
     if (sub.flow?.raw) {
@@ -3298,6 +3887,11 @@ async function collectAggregateUris(entry) {
       } catch {}
     }
     if (!got.length) got = await fetchUrisForSub(sub, AGG_SOURCE_TIMEOUT_MS);
+    if (sub.nameUnify && parsed.length) {
+      const u = unifyNodeNames(parsed);
+      parsed = u.nodes;
+      got = renameUrisByPairs(got, u.pairs);
+    }
     const f = filterSubBundle(sub.name, got, parsed);
     return { got: f.got, parsed: f.parsed };
   });
@@ -3346,6 +3940,12 @@ async function buildLocalAggregateBody(entry, target) {
   if (AGG_NODE_LIMIT > 0) {
     if (nodes.length > AGG_NODE_LIMIT) { aggTruncated = nodes.length - AGG_NODE_LIMIT; nodes = nodes.slice(0, AGG_NODE_LIMIT); }
     if (uris.length > AGG_NODE_LIMIT) { aggTruncated = Math.max(aggTruncated, uris.length - AGG_NODE_LIMIT); }
+  }
+  // 2026-12-20：合并 + 截断后全局重编号（同一地区跨订阅连续 01、02…，不再出现 " #2"）
+  {
+    const rn = renumberAggregateNames(nodes, uris);
+    nodes = rn.nodes;
+    uris = rn.uris;
   }
   const tkey = String(target || '').toLowerCase();
   // 2026-10-25：URI 是「明文未编码节点链接」，不能和 v2ray/小火箭一起走 base64。
@@ -3446,11 +4046,31 @@ function dedupeBundleNow(cid, b) {
   }
   return removed;
 }
+// 2026-12-26：存量合集体检 —— 把「转不成代理」的条目从合集里清掉：
+//   · 公告/占位节点（剩余流量、套餐到期…）→ classifyNode 非 real
+//   · 坏链接（base64 断掉、修不好、解析不出 server）→ server 空
+// 与入库拦截（addSingleNodes 的 fake 过滤）互补：老数据在「🔄 更新」时收口，
+// 面板的「可测节点 / 合集共 N 条」与测速/导出看到的是同一批节点。
+function sanitizeBundleNow(cid, b) {
+  if (!b || !Array.isArray(b.nodes) || !b.nodes.length) return 0;
+  const keep = [];
+  let removed = 0;
+  for (const u of b.nodes) {
+    const p = parseNodes(u)[0];
+    if (p && p.server && classifyNode(p) === 'real') { keep.push(u); continue; }
+    removed++;
+  }
+  if (removed) {
+    b.nodes = keep;
+    b.flow = { ...(b.flow || {}), ok: true, nodes: keep.length };
+  }
+  return removed;
+}
 async function addSingleNodes(cid, uris) {
   const subs = subsOf(cid);
   let b = subs.find(s => s.bundle);
   if (!b) {
-    b = { name: `tg${cid}-single`, url: '', title: BUNDLE_TITLE, local: true, bundle: true, nodes: [], flow: { ok: true, nodes: 0 }, ts: Date.now() };
+    b = { name: `tg${cid}-single`, url: '', title: BUNDLE_TITLE, local: true, bundle: true, nodes: [], flow: { ok: true, nodes: 0 }, ts: Date.now(), nameUnify: true };
     subs.unshift(b);
   }
   b.nodes = b.nodes || [];
@@ -3459,6 +4079,13 @@ async function addSingleNodes(cid, uris) {
   for (const u of uris) {
     // 占位通知类节点（127.0.0.1 / "下载次数已用尽"等）不进合集
     if (isFakeUri(u)) { fake.push(u); continue; }
+    // 2026-12-25：公告/占位节点（剩余流量、套餐到期…）和坏链接（base64 断掉的 vmess →
+    // 解析不出 server）也转不成 Clash 代理 —— 放进合集只会让「合集 116 条 / 测速 114」
+    // 对不上，直接挡在门外。
+    {
+      const _p = parseNodes(u)[0];
+      if (_p && (!_p.server || classifyNode(_p) !== 'real')) { fake.push(u); continue; }
+    }
     const k = uriKey(u);
     if (seen.has(k)) { dup.push(u); continue; }
     seen.add(k);
@@ -3518,8 +4145,20 @@ async function dropBundleNode(cid, idx) {
   }
   return { text, list: subs };
 }
+// 2026-12-25：合集里能真正转成 Clash 代理的节点数（坏链接/公告/占位不算）。
+// 测速只测这些 —— 面板/清单标出「可测 N」，和测速报告的节点数就对得上了。
+function bundleUsableCount(parsed) {
+  return (parsed || []).filter((n) => n && n.server && classifyNode(n) === 'real').length;
+}
 function bundleNodesOf(sub) {
-  return parseNodes((sub.nodes || []).join('\n')).map((n, i) => ({ ...n, idx: i + 1 }));
+  let list = parseNodes((sub.nodes || []).join('\n'));
+  // 2026-12-25：nameUnify 合集 → 面板/节点清单也走统一名（和测速报告/导出/客户端同一套）。
+  // 之前这里直接 parseNodes → 面板预览还是源站原名（新加坡·甲骨云-Hysteria2 / AWS-Argo-VLESS），
+  // 和测速/导出的「🇸🇬 新加坡 Oracle hysteria2 01」对不上，地区分布也全落到 🌐。
+  if (sub.nameUnify && list.length) {
+    try { list = unifyNodeNames(list).nodes; } catch (e) { console.error('bundleNodesOf unify:', e?.message || e); }
+  }
+  return list.map((n, i) => ({ ...n, idx: i + 1 }));
 }
 function bundleListText(cid) {
   const b = bundleOf(cid);
@@ -3531,9 +4170,11 @@ function bundleListText(cid) {
     return `${r.flag || '🌐'} <b>${n.idx}. ${esc(short(nodeLabel(n), 22))}</b>\n     <code>${esc(n.server || '?')}${n.port ? ':' + n.port : ''}</code> · <i>${esc(chips)}</i>`;
   });
   const body = rows.length ? rows.join('\n') : '（节点格式未能识别，可用 /delnode 编号 清理）';
+  const usable = bundleUsableCount(parsed);
+  const badN = Math.max(0, b.nodes.length - usable);
   return {
     parse_mode: 'HTML', disable_web_page_preview: true,
-    text: `📦 <b>${BUNDLE_TITLE}</b> · ${b.nodes.length} 个节点\n\n${body}\n\n<i>/delnode &lt;编号&gt; 移除单个 · /del 编号 删除整个合集</i>`,
+    text: `📦 <b>${BUNDLE_TITLE}</b> · ${b.nodes.length} 个节点${badN ? `（可测 ${usable} · ${badN} 条坏链接/公告）` : ''}\n\n${body}\n\n<i>/delnode &lt;编号&gt; 移除单个 · /del 编号 删除整个合集</i>`,
   };
 }
 
@@ -3556,6 +4197,14 @@ function bundlePanelText(cid) {
     };
   }
   const parsed = bundleNodesOf(b);
+  // 2026-12-25：合集条目里可能混着坏链接（base64 断掉的 vmess）和公告/占位节点 ——
+  // 它们进不了 Clash 配置，测速只测能转出来的那些（116 条 → 测 114）。
+  // 面板把「可测」标出来，数量就对得上了。
+  const usable = bundleUsableCount(parsed);
+  const badN = Math.max(0, b.nodes.length - usable);
+  const countLine = badN
+    ? `🔢 <b>${usable}</b> 个可测节点\n<i>合集共 ${b.nodes.length} 条 · ${badN} 条坏链接/公告无法转成代理</i>`
+    : `🔢 <b>${b.nodes.length}</b> 个节点`;
   // 地区分布统计
   const dist = {};
   for (const n of parsed) {
@@ -3576,7 +4225,7 @@ function bundlePanelText(cid) {
       `📦 <b>自建合集</b>`,
       `<i>零散节点自动汇集 · 可独立导出</i>`,
       '',
-      `<blockquote>🔢 <b>${b.nodes.length}</b> 个节点\n${chips ? `🌏 ${chips}\n` : ''}${preview}${parsed.length > 6 ? `\n<i>…另有 ${parsed.length - 6} 个</i>` : ''}</blockquote>`,
+      `<blockquote>${countLine}\n${chips ? `🌏 ${chips}\n` : ''}${preview}${parsed.length > 6 ? `\n<i>…另有 ${parsed.length - 6} 个</i>` : ''}</blockquote>`,
       '',
       page ? `🎯 选格式页\n${esc(page)}` : '',
     ].filter(Boolean).join('\n'),
@@ -4271,6 +4920,15 @@ async function rawNodeFallback(entry) {
   let nodes = raw ? parseNodes(raw) : parseNodes(uris.join('\n'));
   if (!uris.length) uris = nodes.map(uriFromNode).filter(Boolean);
   if (!uris.length) uris = urisFromClashText(raw);
+  // 2026-12-18：nameUnify 订阅 → 节点名统一成「🇭🇰 香港 01」（导出给客户端的就是这套名字）
+  {
+    const _su = subOfEntry(entry);
+    if (_su && _su.nameUnify && nodes.length) {
+      const _u = unifyNodeNames(nodes);
+      nodes = _u.nodes;
+      uris = renameUrisByPairs(uris, _u.pairs);
+    }
+  }
   // 2026-10-29：排除名单（删除不可用）在下发链路生效 —— 之前名单只在聚合源收集时读，
   // 客户端实际拿到的订阅里节点一个没少。
   {
@@ -4353,13 +5011,20 @@ async function buildFromSourceNodes(entry, target) {
         });
         if (_got.res.ok) {
           const body = _got.text;
-          const parsed = applyExcludes(entry.name, parseNodes(body));
+          let _p0 = parseNodes(body);
+          let _pairs3 = null;
+          const _su3 = subOfEntry(entry);
+          if (_su3 && _su3.nameUnify && _p0.length) {
+            const _u3 = unifyNodeNames(_p0);
+            _p0 = _u3.nodes;
+            _pairs3 = _u3.pairs;
+          }
+          const parsed = applyExcludes(entry.name, _p0);
           if (parsed.length) {
-            fallback = {
-              raw: body,
-              nodes: parsed,
-              uris: bodyToUris(body).length ? bodyToUris(body) : parsed.map(uriFromNode).filter(Boolean),
-            };
+            let _uris3 = bodyToUris(body);
+            if (!_uris3.length) _uris3 = parsed.map(uriFromNode).filter(Boolean);
+            if (_pairs3) _uris3 = renameUrisByPairs(_uris3, _pairs3);
+            fallback = { raw: body, nodes: parsed, uris: _uris3 };
             nodes = parsed;
           }
         }
@@ -5095,6 +5760,21 @@ function adPanelText(cid) {
 //   ① 本机补全出来的配置（fragment → 完整配置）
 //   ② 上游/源站本来就是完整的配置（原样透传的情况）
 // 各客户端语法不同，分别处理。
+// 订阅域名规则的目标出口（2026-12-25）：不再写死 DIRECT。
+// 用户本地直连 Cloudflare 443 被 TLS 重置时（浏览器 ERR_CONNECTION_CLOSED、Clash Verge 导入 tls handshake eof），
+// 写死 DIRECT 会让订阅链接在浏览器和客户端里都打不开。改成跟随配置里 MATCH 的出口（代理组），
+// 没有 MATCH 或 MATCH 本身就是 DIRECT 时才退回 DIRECT。
+function subHostRule(text, host) {
+  const src = String(text || '');
+  // MATCH 的策略名可能带空格（如「🐟 漏网之鱼」），必须取到行尾
+  const m = /^\s*-\s*MATCH\s*,\s*([^\n#]+?)\s*$/m.exec(src);
+  if (m && m[1] && m[1].trim() !== 'DIRECT') return `DOMAIN,${host},${m[1].trim()}`;
+  // 没有 MATCH 行时退回主选择组；连主组都没有才用 DIRECT
+  const g = /^\s*-\s*name:\s*🚀 节点选择\s*$/m.exec(src);
+  if (g) return `DOMAIN,${host},🚀 节点选择`;
+  return `DOMAIN,${host},DIRECT`;
+}
+
 function injectAdRules(body, target, mode) {
   const text = String(body || '');
   if (!text.trim() || !mode || mode === 'off') return text;
@@ -5123,7 +5803,8 @@ function injectAdRules(body, target, mode) {
     // ⚠️ 分流注入器也会加同一行，这里先查重避免重复。
     let host = '';
     try { host = new URL(adUrl).hostname; } catch {}
-    const directLine = (host && !text.includes(`DOMAIN,${host},DIRECT`)) ? `  - DOMAIN,${host},DIRECT` : '';
+    const hostRule = host ? subHostRule(text, host) : '';
+    const directLine = (hostRule && !text.includes(hostRule)) ? `  - ${hostRule}` : '';
     const ruleLine = (directLine ? directLine + '\n' : '') + `  - RULE-SET,${provName},REJECT`;
     if (/^rule-providers\s*:/m.test(text)) {
       // 已有 rule-providers：往里追加一条（插到该段第一项之前）
@@ -5591,7 +6272,7 @@ function guardPanelText(cid) {
       '<b>最近访问</b>',
       recent.length ? recent.join('\n') : '<i>暂无记录</i>',
       '',
-      '<i>频率限制默认开启（单订阅每分钟 ${RATE_MAX} 次）；IP 绑定与 UA 检查默认关闭</i>',
+      `<i>频率限制默认开启（单订阅每分钟 ${RATE_MAX} 次）；IP 绑定与 UA 检查默认关闭</i>`,
     ].join('\n'),
   };
 }
@@ -5812,7 +6493,7 @@ function routeInjectClash(text) {
   const ruleLines = [];
   // 规则集自身走直连：mihomo 拉 rule-provider 时会套用规则表，
   // 命中 MATCH 就走代理（浪费流量，代理不通时还会拉不到规则）。
-  if (host) ruleLines.push(`  - DOMAIN,${host},DIRECT`);
+  if (host) ruleLines.push(`  - ${subHostRule(text, host)}`);
   for (const key of ROUTE_ORDER) {
     const g = ROUTE_GROUPS[key];
     const url = routeRuleUrl('ClashMeta', key);
@@ -6611,6 +7292,12 @@ const REGION_FLAG = {
   NO: '🇳🇴', FI: '🇫🇮', IE: '🇮🇪', BE: '🇧🇪', CZ: '🇨🇿', RO: '🇷🇴', GR: '🇬🇷',
   IL: '🇮🇱', SA: '🇸🇦', EG: '🇪🇬', ZA: '🇿🇦', MX: '🇲🇽', CL: '🇨🇱', NZ: '🇳🇿',
   PK: '🇵🇰', BD: '🇧🇩', KH: '🇰🇭', NP: '🇳🇵', KZ: '🇰🇿', GE: '🇬🇪', HU: '🇭🇺',
+  // 2026-12-20：名字里没写地区、用服务商缓存 countryCode 兜底时会用到
+  LV: '🇱🇻', EE: '🇪🇪', LT: '🇱🇹', BG: '🇧🇬', SK: '🇸🇰', SI: '🇸🇮', IS: '🇮🇸',
+  LU: '🇱🇺', CO: '🇨🇴', KG: '🇰🇬', MD: '🇲🇩', VE: '🇻🇪', CY: '🇨🇾', UZ: '🇺🇿',
+  ME: '🇲🇪', AM: '🇦🇲', TJ: '🇹🇯', GT: '🇬🇹', CM: '🇨🇲', PE: '🇵🇪', EC: '🇪🇨',
+  KE: '🇰🇪', KP: '🇰🇵', IR: '🇮🇷', NE: '🇳🇪', RS: '🇷🇸', NG: '🇳🇬', AL: '🇦🇱',
+  LY: '🇱🇾', CR: '🇨🇷',
 };
 // 地区中文名（用于策略组命名，截图那种「🇭🇰 香港节点」风格）
 const REGION_CN = {
@@ -6623,6 +7310,11 @@ const REGION_CN = {
   NO: '挪威', DK: '丹麦', PT: '葡萄牙', AT: '奥地利', CZ: '捷克', RO: '罗马尼亚',
   GR: '希腊', KH: '柬埔寨', PK: '巴基斯坦', BD: '孟加拉', NP: '尼泊尔', KZ: '哈萨克',
   GE: '格鲁吉亚', HU: '匈牙利', SA: '沙特',
+  LV: '拉脱维亚', EE: '爱沙尼亚', LT: '立陶宛', BG: '保加利亚', SK: '斯洛伐克', SI: '斯洛文尼亚',
+  IS: '冰岛', LU: '卢森堡', CO: '哥伦比亚', KG: '吉尔吉斯斯坦', MD: '摩尔多瓦', VE: '委内瑞拉',
+  CY: '塞浦路斯', UZ: '乌兹别克斯坦', ME: '黑山', AM: '亚美尼亚', TJ: '塔吉克斯坦', GT: '危地马拉',
+  CM: '喀麦隆', PE: '秘鲁', EC: '厄瓜多尔', KE: '肯尼亚', KP: '朝鲜', IR: '伊朗', NE: '尼日尔',
+  RS: '塞尔维亚', NG: '尼日利亚', AL: '阿尔巴尼亚', LY: '利比亚', CR: '哥斯达黎加',
 };
 // ⚠️ OpenAI / Claude 等 AI 服务屏蔽的地区 —— AI 策略组必须排除这些节点，
 //    否则用户选中后会直接报「地区不支持」。实测香港、俄罗斯等均被屏蔽。
@@ -6681,13 +7373,68 @@ const REGION_WORDS = [
   ['AU', ['澳大利亚', '澳洲', '悉尼', '墨尔本', 'australia', 'sydney', 'melbourne', 'au']],
   ['RU', ['俄罗斯', '俄羅斯', '莫斯科', 'russia', 'moscow', 'ru']],
   ['UA', ['乌克兰', '烏克蘭', 'ukraine']],
-  ['CN', ['中国', '中國', '回国', '回國', '中转', 'china', 'cn', '北京', '上海', '广州', '深圳', '杭州', '成都', '重庆', '南京', '武汉', '西安', '长沙', '厦门', '福州', '东莞', '宁波', '苏州', '天津', '青岛', '沈阳', '大连', '合肥', '郑州', '昆明', '贵阳', '南宁', '海口', '兰州', '太原', '济南', '南昌', '长春', '哈尔滨', '乌鲁木齐', '呼和浩特', '银川', '西宁', '拉萨', '石家庄', '电信', '联通', '移动', '铁通', '教育网']],
+  ['CN', ['中国', '中國', '回国', '回國', 'china', 'cn', '北京', '上海', '广州', '深圳', '杭州', '成都', '重庆', '南京', '武汉', '西安', '长沙', '厦门', '福州', '东莞', '宁波', '苏州', '天津', '青岛', '沈阳', '大连', '合肥', '郑州', '昆明', '贵阳', '南宁', '海口', '兰州', '太原', '济南', '南昌', '长春', '哈尔滨', '乌鲁木齐', '呼和浩特', '银川', '西宁', '拉萨', '石家庄', '电信', '联通', '移动', '铁通', '教育网']],
   ['NZ', ['新西兰', '新西蘭', '惠灵顿', 'new zealand', 'wellington', 'nz']],
   ['CA', ['加拿大', '温哥华', '多伦多', 'canada', 'vancouver', 'toronto', 'ca']],
   ['FR', ['法国', '法國', '巴黎', 'france', 'paris', 'fr']],
   ['NL', ['荷兰', '荷蘭', '阿姆斯特丹', 'netherlands', 'amsterdam', 'nl']],
   ['BR', ['巴西', '圣保罗', 'brazil', 'saopaulo', 'br']],
   ['TR', ['土耳其', '伊斯坦布尔', 'turkey', 'istanbul', 'tr']],
+  ['PL', ['波兰', '华沙', 'poland', 'warsaw']],
+  ['SE', ['瑞典', '斯德哥尔摩', 'sweden', 'stockholm']],
+  ['CH', ['瑞士', '苏黎世', 'switzerland', 'zurich']],
+  ['MX', ['墨西哥', 'mexico']],
+  ['ZA', ['南非', 'south africa']],
+  ['IL', ['以色列', 'israel', 'tel aviv']],
+  ['EG', ['埃及', 'egypt']],
+  ['CL', ['智利', 'santiago', 'chile']],
+  ['IE', ['爱尔兰', 'ireland', 'dublin']],
+  ['FI', ['芬兰', 'finland', 'helsinki']],
+  ['NO', ['挪威', 'norway', 'oslo']],
+  ['DK', ['丹麦', 'denmark', 'copenhagen']],
+  ['PT', ['葡萄牙', 'portugal', 'lisbon']],
+  ['AT', ['奥地利', 'austria', 'vienna']],
+  ['CZ', ['捷克', 'czech']],
+  ['RO', ['罗马尼亚', 'romania', 'bucharest']],
+  ['GR', ['希腊', 'greece', 'athens']],
+  ['KH', ['柬埔寨', 'cambodia']],
+  ['PK', ['巴基斯坦', 'pakistan']],
+  ['BD', ['孟加拉', 'bangladesh']],
+  ['NP', ['尼泊尔', 'nepal']],
+  ['KZ', ['哈萨克', 'kazakhstan']],
+  ['GE', ['格鲁吉亚', 'georgia']],
+  ['HU', ['匈牙利', 'hungary', 'budapest']],
+  ['SA', ['沙特', 'saudi']],
+  ['LV', ['拉脱维亚', 'latvia']],
+  ['EE', ['爱沙尼亚', 'estonia']],
+  ['LT', ['立陶宛', 'lithuania']],
+  ['BG', ['保加利亚', 'bulgaria']],
+  ['SK', ['斯洛伐克', 'slovakia']],
+  ['SI', ['斯洛文尼亚', 'slovenia']],
+  ['IS', ['冰岛', 'iceland']],
+  ['LU', ['卢森堡', 'luxembourg']],
+  ['CO', ['哥伦比亚', 'colombia']],
+  ['KG', ['吉尔吉斯斯坦', 'kyrgyz']],
+  ['MD', ['摩尔多瓦', 'moldova']],
+  ['VE', ['委内瑞拉', 'venezuela']],
+  ['CY', ['塞浦路斯', 'cyprus']],
+  ['UZ', ['乌兹别克斯坦', 'uzbekistan']],
+  ['ME', ['黑山', 'montenegro']],
+  ['AM', ['亚美尼亚', 'armenia']],
+  ['TJ', ['塔吉克斯坦', 'tajikistan']],
+  ['GT', ['危地马拉', 'guatemala']],
+  ['CM', ['喀麦隆', 'cameroon']],
+  ['PE', ['秘鲁', 'peru']],
+  ['EC', ['厄瓜多尔', 'ecuador']],
+  ['KE', ['肯尼亚', 'kenya']],
+  ['KP', ['朝鲜', 'north korea']],
+  ['IR', ['伊朗', 'iran']],
+  ['NE', ['尼日尔', 'niger']],
+  ['RS', ['塞尔维亚', 'serbia']],
+  ['NG', ['尼日利亚', 'nigeria']],
+  ['AL', ['阿尔巴尼亚', 'albania']],
+  ['LY', ['利比亚', 'libya']],
+  ['CR', ['哥斯达黎加', 'costa rica']],
 ];
 // 国旗 emoji(区域指示符对) → 两位字母码
 const FLAG_PAIR = /[\uD83C][\uDDE6-\uDDFF][\uD83C][\uDDE6-\uDDFF]/g;
@@ -7276,6 +8023,33 @@ function dropUnreachable(list, dropEmpty) {
     && !(dropEmpty && !String(n.server || '').trim()));
 }
 
+// 2026-12-26：vmess 链接容错解析 —— 源站 base64 里的 JSON 常带手写错误
+// （线上实测：`"port":"443,"id":"…"` 少了一个右引号），JSON.parse 直接抛错被 catch
+// 吞掉 → server 空 → 合集面板算「坏链接」、测速/导出都转不成代理。
+// 先按原样 JSON.parse；失败则修补「字符串值缺右引号 / 引号写在逗号后」再 parse；
+// 仍失败返回 null，由调用方走原有的二次 base64 兜底。
+function parseVmessJson(dec) {
+  const tryParse = (s) => { try { const o = JSON.parse(s); return o && typeof o === 'object' ? o : null; } catch { return null; } };
+  if (!dec) return null;
+  let o = tryParse(dec);
+  if (o) return o;
+  const K = '"[A-Za-z0-9_]+"\\s*:';   // 下一个键（`"id":` 形态）
+  // ① 字符串值缺收尾引号（引号错位到逗号后 / 干脆没写逗号）：
+  //    `"port":"443,"id":"…"` → `"port":"443","id":"…"`；`"port":"443"id":"…"` 同理
+  let s = dec.replace(
+    new RegExp(`("[A-Za-z0-9_]+"\\s*:\\s*")([^"]*?)(,?)(?=${K})`, 'g'),
+    (m, a, b, c) => `${a}${b}",`
+  );
+  o = tryParse(s);
+  if (o) return o;
+  // ② 值缺收尾引号且后面直接是 `}`：`"port":"443}` → `"port":"443"}`
+  s = s.replace(new RegExp(`("[A-Za-z0-9_]+"\\s*:\\s*")([^"]+?)(?=\\s*\\})`, 'g'), (m, a, b) => `${a}${b}"`);
+  o = tryParse(s);
+  if (o) return o;
+  // ③ 多余尾逗号：`{"a":"b",}` → `{"a":"b"}`
+  s = s.replace(/,\s*([}\]])/g, '$1');
+  return tryParse(s);
+}
 function parseNodes(body) {
   let text = String(body || '').trim();
   if (!text) return [];
@@ -7344,8 +8118,13 @@ function parseNodes(body) {
     };
 
     if (scheme === 'vmess') {
+      let o = null;
       try {
-        const o = JSON.parse(b64dec(head, false) || Buffer.from(head, 'base64').toString('utf8'));
+        // 2026-12-26：改走容错解析 parseVmessJson —— 源站 JSON 少引号（"port":"443,"id"）时
+        // 自动修补后照常出节点；修不好返回 null，落进下方原有兜底分支。
+        o = parseVmessJson(b64dec(head, false) || Buffer.from(head, 'base64').toString('utf8'));
+      } catch { o = null; }
+      if (o) {
         n.server = o.add || ''; n.port = String(o.port || '');
         n.uuid = o.id || '';
         n.alterId = o.aid || o.alterId || 0;
@@ -7361,7 +8140,7 @@ function parseNodes(body) {
           }
         }
         if (!n.name && o.ps) n.name = cleanName(o.ps);
-      } catch {
+      } else {
         // 2026-11-14：同 vless 的畸形来源 —— 源站把 "auto:uuid@host:port"
         // 二次 base64 后塞进 vmess:// 壳里，解码结果不是 JSON，旧逻辑 catch 吞掉
         // → server 空 → 测速能判死但「删除不可用」认不出这个节点，永久残留。
@@ -7656,9 +8435,12 @@ async function collectEntryNodes(cid, entry) {
   const _step = 2500;
   for (const s of entrySubs(cid, entry)) {
     if (Date.now() > _deadline) { errors.push('节点统计超时'); break; }
+    // 2026-12-18：nameUnify 订阅先统一节点名，再走排除名单（名单里也是统一后的名字）
+    const norm = (arr) => (s.nameUnify && Array.isArray(arr) && arr.length ? unifyNodeNames(arr).nodes : arr);
     let parsed = [];
     if (s.bundle && s.nodes?.length) parsed = parseNodes(s.nodes.join('\n'));
     else if (s.flow?.raw) parsed = parseNodes(s.flow.raw);
+    if (parsed.length) parsed = norm(parsed);
     // 排除名单生效（删除不可用后清单里不该再出现）
     if (parsed.length) parsed = applyExcludes(s.name, parsed);
     if (parsed.length) {
@@ -7668,27 +8450,45 @@ async function collectEntryNodes(cid, entry) {
     if (s.url) {
       try {
         const r = await fetchNodes(s.url, _step);
-        const got = applyExcludes(s.name, r.nodes || []);
+        const got = applyExcludes(s.name, norm(r.nodes || []));
         if (got.length) { nodes.push(...got); continue; }
         if (r.err) errors.push(r.err);
       } catch (e) { errors.push(e.message); }
     }
-    // 本地导入 / URL 已失效：Sub-Store 里仍存着正文，按 Clash 拉节点原文
+    // 本地导入 / URL 已失效：Sub-Store 里仍存着正文，按 Clash 拉节点原文。
+    // 2026-12-04 修复：这里原来是裸 fetch，SS 指向 127.0.0.1 时被 SSRF 守卫拦成
+    // 「blocked internal target: 127.0.0.1」，本地导入 55 节点一条都出不来。
+    // 改走受控抓取：本机 SS 自身放行，逐跳校验与字节上限照旧。
+    // 2026-12-04 再修：SS 的 /download 要过一遍引擎转换，纯本地订阅（source=local）
+    // 转换后返回 500「中不含有效节点」，所以直接读 /api/sub/<name> 的正文原文最稳。
+    // 顺序：SS 记录原文 → /download 转换结果 → 都空才报错。
     if (s.name) {
+      let body = '';
+      let why = '';
       try {
-        const u = s.url ? dlLink({ kind: 'sub', name: s.name }, 'ClashMeta') : dlLink(entry, 'ClashMeta');
-        const r = await fetch(u, { headers: { 'user-agent': SUB_UA }, signal: AbortSignal.timeout(20000) });
-        const body = r.ok ? await r.text() : '';
-        const list = /^\s*proxies\s*:/m.test(body) ? splitProxyEntries(extractProxiesSection(body)) : [];
-        const got = list.length ? applyExcludes(s.name, parseNodes(list.join('\n'))) : [];
-        if (got.length) { nodes.push(...got); continue; }
-        if (!list.length) errors.push(`Sub-Store 无节点(${r.status})`);
-      } catch (e) { errors.push(e.message); }
+        const rec = await ssJson('/api/sub/' + encodeURIComponent(s.name));
+        body = String((rec && (rec.content || (rec.data && rec.data.content))) || '');
+      } catch (e) { why = e.message; }
+      if (!/^\s*proxies\s*:/m.test(body)) {
+        try {
+          const u = s.url ? dlLink({ kind: 'sub', name: s.name }, 'ClashMeta') : dlLink(entry, 'ClashMeta');
+          const _got = await guardedFetchText(u, { headers: { 'user-agent': SUB_UA }, timeoutMs: 20000 });
+          if (_got.res.ok && _got.text) body = _got.text;
+          else why = why || `Sub-Store 无节点(${_got.res.status})`;
+        } catch (e) { why = why || e.message; }
+      }
+      const _clash = /^\s*proxies\s*:/m.test(body);
+      // Clash 段落必须整段交给 parseNodes：proxies 每条是多行 YAML，
+      // splitProxyEntries 切出来是 48 个碎块，逐块 parseNodes 只会得到 0。
+      const list = _clash ? [extractProxiesSection(body)] : [];
+      const got = _clash ? applyExcludes(s.name, norm(parseNodes(body))) : [];
+      if (got.length) { nodes.push(...got); continue; }
+      if (!list.length) errors.push(why || 'Sub-Store 无节点');
     }
     if (s.name) {
       try {
         const r = await fetchNodes(linkOf(s, 'V2Ray'), _step);
-        const got = applyExcludes(s.name, r.nodes || []);
+        const got = applyExcludes(s.name, norm(r.nodes || []));
         if (got.length) { nodes.push(...got); continue; }
         if (r.err) errors.push(r.err);
       } catch (e) { errors.push(e.message); }
@@ -7856,7 +8656,9 @@ function renderInfoPage(entry) {
     body += `</div>`;
   } else {
     const flow = entryFlow(entry);
-    body += flowCardHtml(flow, null, `${SHORT_BASE}/g/${entry.code}`);
+    // 本页已经渲染了 #nodesec 节点段，链接必须走页内锚点；原先指向 /g/{code}
+    // 会整页重载回到选择格式页，用户点"查看全部节点"反而离开节点列表。
+    body += flowCardHtml(flow, null, '#nodesec');
     body += `<div class="sec" id="nodesec">节点列表</div><div class="nlist" id="nl"><div class="node"><span class="nm">加载中…</span></div></div>`;
     body += `<div class="tip">数据实时抓取自订阅源</div>`;
     const js = `
@@ -7988,18 +8790,21 @@ function renderNodeFragment(entry, nodes, err) {
 // 分组设计：**每个格式只在一个组里出现**，避免重复项让用户困惑。
 // 「一键唤端」组内每一项都带专属 scheme，点了直接拉起对应 App。
 // 「通用格式」组只放不绑定特定客户端的输出。
+// items 必须写 TARGETS 的规范 key。曾用中文 label 字面量（'小火箭'/'Quantumult X'/
+// 'FlClash 桌面'/'Sing-box'/'URI 列表'/'JSON 通用'），而 normTarget 只按 key/aliases
+// 匹配，导致 25 个格式里 3 个被静默跳过（网页选页只出 22 个）。
 const FORMAT_GROUPS = [
   { name: '📱 手机端 · 安卓', items: [
     'CMFA', 'FlClash', 'Bettbox', 'NekoBox', 'Karing', 'Hiddify', 'V2Ray', 'Surfboard',
   ] },
   { name: '📱 手机端 · iOS', items: [
-    '小火箭', 'Surge', 'Quantumult X', 'Loon', 'Stash', 'Egern', 'Anywhere',
+    'Shadowrocket', 'Surge', 'QX', 'Loon', 'Stash', 'Egern', 'Anywhere',
   ] },
   { name: '💻 电脑端', items: [
-    'Clash Verge', 'Mihomo Party', 'FlClash 桌面', 'Surge Mac', 'V2RayN',
+    'ClashVerge', 'MihomoParty', 'FlClashPC', 'SurgeMac', 'V2RayN',
   ] },
   { name: '🧩 通用格式', items: [
-    'Clash Meta', 'Clash', 'Sing-box', 'URI 列表', 'JSON 通用',
+    'ClashMeta', 'Clash', 'sing-box', 'URI', 'JSON',
   ] },
 ];
 
@@ -8929,9 +9734,10 @@ async function listPagePayload(subs, cid, page = 1) {
   const p = Math.max(1, Math.min(total, Math.round(Number(page)) || 1));
   const start = (p - 1) * pageSize;
   const chunk = subs.slice(start, start + pageSize);
+  const nowSec = Date.now() / 1000;
   const soon = subs.filter((s) => {
     const exp = effExpire(s);
-    return exp && exp > Date.now() && exp - Date.now() <= 14 * 86400000;
+    return !effExpireNever(s) && exp > nowSec && exp <= nowSec + 14 * 86400;
   }).length;
   const kb = chunk.map((s, offset) => {
     const idx = start + offset + 1;
@@ -9286,8 +10092,52 @@ function date(ts) {
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
 }
 function p2(n) { return String(n).padStart(2, '0'); }
-function short(s, max = 26) { return (s || '').replace(/\s+/g, ' ').slice(0, max); }
-function esc(s) { return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+// 2026-11-30：节点名里常带 emoji（国旗、📊、⏳ 等，UTF-16 代理对）。
+// 按码元 .slice() 截断会把代理对切成两半，留下孤立代理项；JSON 序列化后
+// 变成非法 UTF-8，Telegram 直接回 "Bad Request: text must be encoded in UTF-8"，
+// 整条延迟测试报告发不出去（实测 cn_8wrfpn 135 节点报告就这样丢的）。
+// 这里统一：截断时保护代理对，发送前再清一遍孤立代理项与 NUL。
+function stripLoneSurrogates(s) {
+  const str = String(s ?? '');
+  if (!/[\uD800-\uDFFF\u0000]/.test(str)) return str;
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c === 0) continue;                                   // NUL 直接丢
+    if (c >= 0xD800 && c <= 0xDBFF) {                        // 高位代理
+      const n = str.charCodeAt(i + 1);
+      if (n >= 0xDC00 && n <= 0xDFFF) { out += str[i] + str[i + 1]; i++; }
+      continue;                                              // 孤立高位 → 丢
+    }
+    if (c >= 0xDC00 && c <= 0xDFFF) continue;                 // 孤立低位 → 丢
+    out += str[i];
+  }
+  return out;
+}
+function short(s, max = 26) {
+  let t = stripLoneSurrogates(s || '').replace(/\s+/g, ' ');
+  if (t.length <= max) return t;
+  t = t.slice(0, max);
+  const last = t.charCodeAt(t.length - 1);
+  if (last >= 0xD800 && last <= 0xDBFF) t = t.slice(0, -1);   // 截在代理对中间，退一格
+  return stripLoneSurrogates(t);
+}
+function esc(s) { return stripLoneSurrogates(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+// 发送前兜底：递归清洗 payload 里的所有字符串（Blob/二进制原样放过）
+function sanitizeTgValue(v, depth = 0) {
+  if (depth > 6) return v;
+  if (typeof v === 'string') return stripLoneSurrogates(v);
+  if (Array.isArray(v)) return v.map((x) => sanitizeTgValue(x, depth + 1));
+  if (v && typeof v === 'object') {
+    if (typeof Blob !== 'undefined' && v instanceof Blob) return v;
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(v)) return v;
+    const out = {};
+    for (const [k, x] of Object.entries(v)) out[k] = sanitizeTgValue(x, depth + 1);
+    return out;
+  }
+  return v;
+}
 
 // ────────── 事件处理 ──────────
 // ── 底部键盘文字归一化（按钮分发与「等待输入」排除共用同一套清洗） ──
@@ -9689,39 +10539,28 @@ async function handleMessage(msg) {
     });
     setSubs(cid, subsOf(cid));
     const list = subsOf(cid);
-    const g = healthGroups(list.filter((s) => s.url && !s.local && !s.bundle));
+    // 2026-12-25：拉取失败但存量节点还能连 → 不用管（不进待复核/暂时失败/一键删除）
+    const _aiR = await applyAliveIgnore(healthGroups(list.filter((s) => s.url && !s.local && !s.bundle)));
+    const g = _aiR.g;
     await sendUpdateReportFiles(cid, g, targets.length);
     const parts = [];
     parts.push(`🔄 <b>已刷新 ${targets.length} 个订阅</b>`);
     parts.push(healthStatsLine(g));
     if (failN) parts.push('<i>抓取失败已保留旧流量和到期数据（403 / 429 / 超时不会删除订阅或短码）。</i>');
-    const detR = [
-      failedDetailText(cid, deletableGroups(g), 15, '可删除：确认失效 / 流量耗尽'),
-      failedDetailText(cid, g.failed.filter((x) => !x.hard), 10, '疑似失效（需人工确认）'),
-      healthPendingText(cid, g),
-    ].filter(Boolean).join(String.fromCharCode(10, 10));
+    const detR = healthReviewText(cid, g);
     if (detR) parts.push('', detR);
-    const reportText = parts.join('\n');
-    
-    // 更新完成固定给「删除 / 暂不处理」两个按钮（无可删项时删除按钮显示 0 条）
-    const deletable = deletableGroups(g);
-    const tail = deletable.length
-      ? `检测到 ${deletable.length} 条确认失效/流量耗尽订阅，是否从订阅列表中删除？`
-      : '没有确认失效或流量耗尽的订阅，无需清理。';
+    if (_aiR.ignored.size) parts.push('', aliveIgnoredNote(_aiR.ignored.size));
+    parts.push('', HEALTH_RETAIN_NOTE);
+    const _cleanR = healthCleanupGroups(cid, g).length;
+    const _kbR = [];
+    if (_cleanR) _kbR.push([{ text: '🗑 一键删除 ' + _cleanR + ' 条（失效/过期/耗尽）', callback_data: 'lf:list:healthdelask' }]);
+    _kbR.push([{ text: '🩺 失效节点明细', callback_data: 'deadnodes:rescan' }]);
+    _kbR.push([{ text: '📋 订阅列表', callback_data: 'lp:list:1' }]);
     return send({
       parse_mode: 'HTML',
       disable_web_page_preview: true,
-      text: reportText + String.fromCharCode(10, 10) + tail,
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: `🗑 删除 ${deletable.length} 条`, callback_data: 'lf:list:delfailed' },
-            { text: '🔄 暂不处理', callback_data: 'lf:list:keepfailed' },
-          ],
-          [{ text: '🩺 失效节点明细', callback_data: 'deadnodes:rescan' }],
-          [{ text: '📋 订阅列表', callback_data: 'lp:list:1' }],
-        ],
-      },
+      text: parts.join('\n'),
+      reply_markup: { inline_keyboard: _kbR },
     });
   }
 
@@ -10124,9 +10963,14 @@ ${listHead(subs, cid)}` });
   // 2026-10-25：支持一次粘贴多条订阅链接（之前只加第一条）
   const links = pickUrls(text);
   if (links.length === 1) {
-    const { text: head, list } = await addSub(cid, links[0]);
-    const payload = await listPagePayload(list, cid, 1);
-    return send({ ...payload, text: `${head}\n\n${payload.text}` });
+    const r = await addSub(cid, links[0]);
+    // 2026-12-18：添加成功 → 直接回「节点订阅库」样式详情卡片
+    // （📦 名称（状态）/ 订阅链接可点即复制 / 引用块 7 行 / 📡 节点列表块），不再回列表页
+    if (!r.invalid && !r.merged && r.entry) {
+      return send(await detailPayload(cid, r.entry));
+    }
+    const payload = await listPagePayload(r.list, cid, 1);
+    return send({ ...payload, text: `${r.text}\n\n${payload.text}` });
   }
   if (links.length > 1) {
     const MAX_BATCH = Number(process.env.MAX_BATCH_LINKS || 30);
@@ -10562,7 +11406,8 @@ async function handleCallback(q) {
     if (op === 'nodes') return await cbNodes(q, cid, mid, entry, Number(rest[0]) || 0);
     if (op === 'npage') return tgCall('answerCallbackQuery', { callback_query_id: q.id, text: `第 ${rest[0]} / ${rest[1]} 页` });
     if (op === 'save') return await cbSave(q, cid, mid, entry);
-    if (op === 'speed') { await tgCall('answerCallbackQuery', { callback_query_id: q.id }); return await runSpeedFlow(cid, entry, mid); }
+    // 2026-11-29：点下去先秒回，不把界面卡在「等 TG 响应」这一步
+    if (op === 'speed') { tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '开始延迟测试…' }).catch(() => {}); const _p = await runSpeedFlow(cid, entry, mid); if (_p && typeof _p === 'object') return await editMsg(cid, mid, _p); return; }
     if (op === 'sexport') { await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '导出中…' }); const p = await exportAliveSub(cid, entry); return await editMsg(cid, mid, p); }
     if (op === 'sclean') { await tgCall('answerCallbackQuery', { callback_query_id: q.id }); const p = await cleanDeadBundle(cid, entry); return await editMsg(cid, mid, p); }
     if (op === 'sdeldead') { await tgCall('answerCallbackQuery', { callback_query_id: q.id }); return await editMsg(cid, mid, deleteDeadConfirm(cid, entry)); }
@@ -10634,7 +11479,10 @@ async function handleCallback(q) {
       });
     }
     if (op === 'sdeldeadok') { await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '处理中…' }); return await editMsg(cid, mid, await deleteDeadNodes(cid, entry)); }
-    if (op === 'cnretest') { await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '开始延迟测试…' }); return await runSpeedFlow(cid, entry, mid); }
+    // 2026-12-01：runSpeedFlow 在「手机执行器在线」分支直接 return cnSubmit 的 payload，
+    // 自己不 editMsg（ack 帧除外），而这里又把返回值丢掉了 —— 结果「重新提交」点下去
+    // 界面没有任何变化（任务号/刷新键只存在于返回值里）。与 op==='speed' 同一口径回写。
+    if (op === 'cnretest') { tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '开始延迟测试…' }).catch(() => {}); const _p = await runSpeedFlow(cid, entry, mid); if (_p && typeof _p === 'object') return await editMsg(cid, mid, _p); return; }
     if (op === 'cnresult') { await tgCall('answerCallbackQuery', { callback_query_id: q.id }); const p = await cnShowResult(cid, entry, mid); return await editMsg(cid, mid, p); }
     if (op === 'cnexport') { await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '导出中…' }); const p = await cnExportAlive(cid, entry); return await editMsg(cid, mid, p); }
   } catch (e) {
@@ -10655,6 +11503,7 @@ async function handleCallback(q) {
 // 编辑消息的安全封装：内容与当前完全一致时 Telegram 会返回 400，这里直接跳过
 const editCache = new Map();
 async function editMsg(cid, mid, payload) {
+  if (process.env.__DBG_EDIT__) console.error('__DBG_EDIT__ start mid=' + mid);
   const sig = `${cid}:${mid}:${payload.text}:${JSON.stringify(payload.rich_message || {})}:${JSON.stringify(payload.reply_markup || {})}`;
   if (editCache.get(`${cid}:${mid}`) === sig) {
     return { ok: true, skipped: true };   // 与上次渲染完全相同，无需再发
@@ -10663,6 +11512,14 @@ async function editMsg(cid, mid, payload) {
   if (r && r.ok) {
     editCache.set(`${cid}:${mid}`, sig);
     if (editCache.size > 500) editCache.clear();
+  } else if (r && /message is not modified/i.test(String(r.description || ''))) {
+    // 内容与当前一致也算成功：缓存写上，别再反复重试
+    editCache.set(`${cid}:${mid}`, sig);
+    if (editCache.size > 500) editCache.clear();
+    return { ok: true, skipped: true };
+  } else {
+    // 以前这里静默失败，用户只看到「一直没结果」。把原因打出来。
+    console.error('editMsg failed:', tgStatus(r));
   }
   return r;
 }
@@ -10729,37 +11586,27 @@ async function cbListAction(q, cid, mid, op, rest) {
       // 🩺 体检：统计 + 列出疑似失效订阅具体条目（不发文件）
       if (action === 'health') {
         await tgCall('answerCallbackQuery', { callback_query_id: q.id });
-        return editMsg(cid, mid, healthPanelPayload(cid));
+        return editMsg(cid, mid, await healthPanelPayload(cid));
       }
-      // 🗑 删除全部疑似失效订阅（先入回收站，30 天可撤销）
+      // 已发送的旧键盘仍能回调 delfailed。执行入口本身只展示报告，不触及订阅或短链。
       if (action === 'delfailed') {
-        const remote = subsOf(cid).filter((x) => x.url && !x.local && !x.bundle);
-        const g = healthGroups(remote);
-        const deletable = deletableGroups(g);
-        if (!deletable.length) {
+        await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '未证实存量节点全部失效，已保留订阅' });
+        return editMsg(cid, mid, await healthPanelPayload(cid));
+      }
+      // 🗑 一键删除（2026-12-04）：确认页 → 执行。只吃「确认失效 + 已过期」
+      if (action === 'healthdelask') {
+        const remote = subsOf(cid).filter(s => s.url && !s.local && !s.bundle);
+        // 2026-12-25：有活节点的不进删除清单
+        const ask = cleanupAskPayload(cid, (await applyAliveIgnore(healthGroups(remote))).g);
+        if (!ask) {
           await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '没有可删除的订阅' });
-          const payload = await listPagePayload(subsOf(cid), cid, 1);
-          payload.text = '✅ <b>没有需要清理的订阅</b>' + String.fromCharCode(10, 10) + payload.text;
-          return editMsg(cid, mid, payload);
+          return editMsg(cid, mid, await healthPanelPayload(cid));
         }
-        const delTargets = deletable.map((x) => x.s);
-        // deletable 是 {s, why, hard} 结构，failedDetailText 吃的也是这个结构；
-        // 早前误传纯订阅数组 → 编号渲染成 00、原因渲染成 undefined。
-        const delDetail = failedDetailText(cid, deletable, 10, '已删除');
-        for (const x of delTargets) pushTrash(cid, x, x.code);
-        setSubs(cid, subsOf(cid).filter((x) => !delTargets.includes(x)));
-        for (const x of delTargets) {
-          unbindCode(x);
-          if (x.name) await ssJson('/api/sub/' + encodeURIComponent(x.name), { method: 'DELETE' }).catch(() => {});
-        }
-        await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '已删除' });
-        const doneText = '🗑 <b>已删除 ' + delTargets.length + ' 条失效/耗尽/过期订阅</b>\n\n' + delDetail
-          + '\n\n<i>剩余 ' + subsOf(cid).length + ' 个订阅 · 30 天内可点「♻️ 撤销删除」恢复</i>';
-        return editMsg(cid, mid, {
-          parse_mode: 'HTML', disable_web_page_preview: true,
-          text: doneText,
-          reply_markup: { inline_keyboard: [[{ text: '📋 订阅列表', callback_data: 'lp:list:1' }]] },
-        });
+        await tgCall('answerCallbackQuery', { callback_query_id: q.id });
+        return editMsg(cid, mid, ask);
+      }
+      if (action === 'healthdelok') {
+        return healthCleanupDo(q, cid, mid);
       }
       // 🔄 暂不删除：体检时用户选择保留疑似失效订阅，回到订阅列表
       if (action === 'keepfailed') {
@@ -10934,43 +11781,26 @@ async function cbListAction(q, cid, mid, op, rest) {
         });
         setSubs(cid, subsOf(cid));
         const list2 = subsOf(cid);
-        const g2 = healthGroups(list2.filter((s) => s.url && !s.local && !s.bundle));
+        // 2026-12-25：拉取失败但存量节点还能连 → 不用管
+        const _ai2 = await applyAliveIgnore(healthGroups(list2.filter((s) => s.url && !s.local && !s.bundle)));
+        const g2 = _ai2.g;
         await sendUpdateReportFiles(cid, g2, targets.length);
         const stats = healthStatsLine(g2);
         const head2 = [`✅ <b>已刷新 ${targets.length} 个订阅</b>`, stats];
         if (failN) head2.push('<i>抓取失败已保留旧流量和到期数据。</i>');
-        const det2 = [
-          failedDetailText(cid, deletableGroups(g2), 15, '可删除：确认失效 / 流量耗尽'),
-          failedDetailText(cid, g2.failed.filter((x) => !x.hard), 10, '疑似失效（需人工确认）'),
-          healthPendingText(cid, g2),
-        ].filter(Boolean).join(String.fromCharCode(10, 10));
+        const det2 = healthReviewText(cid, g2);
         if (det2) head2.push('', det2);
-        
-        // 更新完成固定给「删除 / 暂不处理」两个按钮：
-        // 有可删目标时删除按钮写条数，没有时写「删除 0 条」并提示无可删项，
-        // 用户不需要先自己判断有没有失效订阅。
-        const deletable2 = deletableGroups(g2);
-        if (deletable2.length) {
-          head2.push('', `检测到 ${deletable2.length} 条确认失效/流量耗尽订阅，是否从订阅列表中删除？`);
-        } else {
-          const attn = g2.failed.length + g2.temporary.length + g2.unknown.length;
-          head2.push('', attn
-            ? `<i>没有可确认删除的订阅；${attn} 条异常属临时失败或待确认，已保留，可在「🩺 体检」里逐条查看原因。</i>`
-            : '<i>没有确认失效或流量耗尽的订阅，无需清理。</i>');
-        }
+        if (_ai2.ignored.size) head2.push('', aliveIgnoredNote(_ai2.ignored.size));
+        head2.push('', HEALTH_RETAIN_NOTE);
+        const _clean2 = healthCleanupGroups(cid, g2).length;
+        const _kb2 = [];
+        if (_clean2) _kb2.push([{ text: '🗑 一键删除 ' + _clean2 + ' 条（失效/过期/耗尽）', callback_data: 'lf:list:healthdelask' }]);
+        _kb2.push([{ text: '🩺 失效节点明细', callback_data: 'deadnodes:rescan' }]);
+        _kb2.push([{ text: '📋 订阅列表', callback_data: 'lp:list:1' }]);
         return editMsg(cid, mid, {
           parse_mode: 'HTML', disable_web_page_preview: true,
           text: head2.join(String.fromCharCode(10)),
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: `🗑 删除 ${deletable2.length} 条`, callback_data: 'lf:list:delfailed' },
-                { text: '🔄 暂不处理', callback_data: 'lf:list:keepfailed' },
-              ],
-              [{ text: '🩺 失效节点明细', callback_data: 'deadnodes:rescan' }],
-              [{ text: '📋 订阅列表', callback_data: 'lp:list:1' }],
-            ],
-          },
+          reply_markup: { inline_keyboard: _kb2 },
         });
       }
       // 📋 节点清单：显示合集内节点（分页）
@@ -10981,6 +11811,8 @@ async function cbListAction(q, cid, mid, op, rest) {
           return editMsg(cid, mid, { parse_mode: 'HTML', text: '📭 <b>合集为空</b>', reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'lf:list:back' }]] } });
         }
         const parsed = bundleNodesOf(b);
+        const usable = bundleUsableCount(parsed);
+        const badN = Math.max(0, b.nodes.length - usable);
         const rows = parsed.slice(0, 20).map(n => {
           const r = n.region || regionOf(n.name);
           const chips = [String(n.type || '?').toLowerCase(), n.tls, n.net].filter(Boolean).join(' · ');
@@ -10989,7 +11821,7 @@ async function cbListAction(q, cid, mid, op, rest) {
         return editMsg(cid, mid, {
           parse_mode: 'HTML', disable_web_page_preview: true,
           text: [
-            `📋 <b>${BUNDLE_TITLE}</b> · ${parsed.length} 个节点`,
+            `📋 <b>${BUNDLE_TITLE}</b> · ${parsed.length} 个节点${badN ? `（可测 ${usable} · ${badN} 条坏链接/公告）` : ''}`,
             '',
             `<blockquote>${rows.join('\n')}${parsed.length > 20 ? `\n<i>…另有 ${parsed.length - 20} 个</i>` : ''}</blockquote>`,
           ].join('\n'),
@@ -11016,13 +11848,15 @@ async function cbListAction(q, cid, mid, op, rest) {
         }
         const before = b.nodes.length;
         const removed = dedupeBundleNow(cid, b);   // 🔄 刷新去重：先清存量重复
+        const cleaned = sanitizeBundleNow(cid, b); // 🧹 2026-12-26：再清公告/坏链接（转不成代理的条目）
         const okSync = await bundleSync(cid, b).catch(() => false);
         b.flow = { ok: true, nodes: b.nodes.length };
         b.ts = Date.now();
         setSubs(cid, subsOf(cid));
         const panel = bundlePanelText(cid);
         const dedupLine = removed ? `\n<i>🔄 去重移除 ${removed} 条重复（${before} → ${b.nodes.length}）</i>` : '';
-        panel.text = `${okSync ? '🔄 <b>合集已更新</b>' : '⚠️ <b>Sub-Store 同步失败</b>'}\n<i>${b.nodes.length} 个节点${okSync ? ' · 转换链接已刷新' : ' · 稍后重试'}</i>${dedupLine}\n\n` + panel.text;
+        const cleanLine = cleaned ? `\n<i>🧹 清理 ${cleaned} 条公告/坏链接（${before - removed} → ${b.nodes.length}）</i>` : '';
+        panel.text = `${okSync ? '🔄 <b>合集已更新</b>' : '⚠️ <b>Sub-Store 同步失败</b>'}\n<i>${b.nodes.length} 个节点${okSync ? ' · 转换链接已刷新' : ' · 稍后重试'}</i>${dedupLine}${cleanLine}\n\n` + panel.text;
         return editMsg(cid, mid, panel);
       }
       // 🧩 整合小订阅到合集
@@ -11235,6 +12069,7 @@ async function cbEditUrlAsk(q, cid, mid, entry) {
 
 // 🗑 删除确认
 async function cbDeleteAsk(q, cid, mid, entry) {
+  if (!entry) return tgCall('answerCallbackQuery', { callback_query_id: q.id, text: '订阅已不存在', show_alert: true });
   const subs = entrySubs(cid, entry);
   const names = subs.map(s => esc(short(subTitle(s), 20))).join('、');
   return editMsg(cid, mid, {
@@ -11279,6 +12114,66 @@ async function cbDeleteDo(q, cid, mid, entry) {
 // 2026-10-30 详情页「直接读」：上次抓取失败时，打开面板就现场重读一次源站，
 // 读到即自愈（状态转正常、节点表跟着换成新正文），不用等定时刷新或手动点按钮。
 // 同一订阅 60 秒内只直读一次，避免连点把面板拖成 20 秒。
+// ── 2026-12-18 详情卡片新样式（对齐「节点订阅库」卡片）──
+// 流量数字统一 GB 两位小数：0.20 GB / 137416.80 GB
+function gbFmt(bytes) { return `${((Number(bytes) || 0) / 1024 ** 3).toFixed(2)} GB`; }
+// 毫秒时间戳 → 北京时间 YYYY-MM-DD HH:MM:SS（服务器是 UTC，这里固定 +8）
+function dateTimeCST(ms) {
+  const t = Number(ms) || 0;
+  if (!t) return '';
+  const d = new Date(t + 8 * 3600 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+// 协议分布：VLESS×36 / VLESS×30 · TROJAN×6
+const PROTO_LABEL = { vless: 'VLESS', vmess: 'VMESS', trojan: 'TROJAN', ss: 'SS', ssr: 'SSR', hysteria: 'HYSTERIA', hysteria2: 'HYSTERIA2', hy2: 'HYSTERIA2', tuic: 'TUIC', anytls: 'ANYTLS', socks: 'SOCKS', socks5: 'SOCKS5', http: 'HTTP' };
+function protoDistText(nodes) {
+  const cnt = new Map();
+  for (const n of nodes || []) {
+    const k = String(n?.type || '').toLowerCase();
+    if (!k) continue;
+    cnt.set(k, (cnt.get(k) || 0) + 1);
+  }
+  if (!cnt.size) return '';
+  return [...cnt.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${PROTO_LABEL[k] || k.toUpperCase()}×${v}`)
+    .join(' · ');
+}
+// 订阅正文里的「永久官网: https://…」占位节点 → 官网地址
+const SITE_NODE_RX = /(?:永久官网|官网地址|官网|发布页|website)\s*[:：]?\s*(https?:\/\/[^\s,，;；)）\]】]+)/i;
+function siteUrlOfNodes(nodes) {
+  for (const n of nodes || []) {
+    const m = SITE_NODE_RX.exec(cleanName(n?.name || ''));
+    if (m) return m[1].replace(/[.,;。，；]+$/, '');
+  }
+  return '';
+}
+// 详情标题里的状态文案
+function statusLabelOf(s) {
+  if (!s) return '';
+  const st = subStatus(s);
+  if (st.text) return `${st.e} ${st.text}`;
+  switch (st.e) {
+    case '🟢': return '🟢 状态正常';
+    case '🟡': return '🟡 需要注意';
+    case '🔴': return '🔴 告急';
+    case '❌': return '❌ 已过期';
+    case '🚫': return '🚫 流量耗尽';
+    case '⚪': return '⚪ 暂无信息';
+    default: return `${st.e} 状态未知`;
+  }
+}
+// 回执卡片里的状态圆点：用量 / 到期取最差的一档
+function flowDotOf(f, pct) {
+  if (f?.never) return '🟢';
+  const exp = Number(f?.expire) || 0;
+  const d = exp ? daysLeft(exp) : null;
+  if (d != null && d < 0) return '❌';
+  if ((d != null && d <= 7) || (pct != null && pct >= 90)) return '🔴';
+  if ((d != null && d <= 30) || (pct != null && pct >= 70)) return '🟡';
+  return '🟢';
+}
 const DETAIL_AUTOREAD_GAP_MS = 60e3;
 const DETAIL_AUTOREAD_TIMEOUT = 8000;
 const DETAIL_AUTOREAD_AT = new Map();
@@ -11296,7 +12191,7 @@ async function detailPayload(cid, entry) {
       const okLive = await refreshFlowEntry(subObj, DETAIL_AUTOREAD_TIMEOUT).catch(() => false);
       setSubs(cid, subsOf(cid));
       persist();
-      console.log(`detail-autoread: ${key} ${okLive ? 'OK 已直读' : 'FAIL 仍失败'}`);
+      console.log(`detail-autoread: ${okLive ? 'OK 已直读' : 'FAIL 仍失败'}`);
     }
   }
   const f = entryFlowOf(cid, entry) || {};
@@ -11310,43 +12205,83 @@ async function detailPayload(cid, entry) {
     ? subsOf(cid).reduce((n, s) => n + (s.flow?.nodes || s.nodes?.length || 0), 0)
     : (f.nodes || 0);
 
-  const lines = [`📊 <b>${esc(dispTitle(entry))}</b>`];
+  // 2026-12-18：节点清单先拿到 —— 协议分布 / 永久官网 都要从它算
+  const { nodes: allNodes, errors: nodeErrors } = await collectEntryNodes(cid, entry);
+  const nodeTotal = allNodes.length || nodes;
+  if (subObj && allNodes.length && Number(subObj.flow?.nodes || 0) !== allNodes.length) {
+    subObj.flow = { ...(subObj.flow || {}), nodes: allNodes.length };
+    persist();
+  }
+
+  // ── 标题行：📦 名称（🟢 状态正常）──
+  const stLabel = entry.kind === 'sub' && subObj ? statusLabelOf(subObj) : '';
+  const lines = [`📦 <b>${esc(dispTitle(entry))}</b>${stLabel ? `（${stLabel}）` : ''}`];
   if (entry.kind === 'agg') lines.push(`<i>聚合 ${subsOf(cid).length} 个订阅</i>`);
 
-  // ── 流量区块（对齐 Python bot 的「流量详情 / 使用进度 / 剩余可用」三行式）──
+  // ── 订阅链接 ──
+  const sourceSubs = entrySubs(cid, entry);
+  if (entry.kind === 'agg') {
+    lines.push(`订阅链接 (${sourceSubs.length} 个):`);
+    if (sourceSubs.length) {
+      for (const [i, s] of sourceSubs.slice(0, 3).entries()) {
+        lines.push(`${i + 1}. ${esc(short(subTitle(s), 18))}`);
+        lines.push(s.url ? `<code>${esc(s.url)}</code>` : '<i>本地导入</i>');
+      }
+      if (sourceSubs.length > 3) lines.push(`<i>…另有 ${sourceSubs.length - 3} 个原链接</i>`);
+    } else {
+      lines.push('<i>聚合内均为本地导入，无原链接</i>');
+    }
+  } else {
+    lines.push(`订阅链接: ${subObj?.url ? `<code>${esc(subObj.url)}</code>` : '<i>本地导入</i>'}`);
+  }
+
+  // ── 流量 / 到期 / 协议分布 / 更新时间：整块引用卡片 ──
+  const fl = [];
   if (unlimited) {
-    lines.push(`流量详情: 已用 ${hum(used)} / 不限量`);
-    lines.push(`使用进度: ♾ 不限量（${manual ? '手动设定' : '机场未设流量上限'}）`);
-    lines.push(`剩余可用: 不限量`);
+    fl.push(`流量详情: ${used ? gbFmt(used) : '0.00 GB'} / 不限量`);
+    fl.push(`使用进度: ♾ 不限量（${manual ? '手动设定' : '机场未设流量上限'}）`);
+    fl.push('剩余可用: 不限量');
   } else if (total) {
     const left = Math.max(total - used, 0);
     const pct = Math.min(100, Math.round(used / total * 100));
-    const [lft, tot] = humPair(left, total);
-    lines.push(`流量详情: ${hum(used)} / ${tot}`);
-    lines.push(`使用进度: <code>${bar(pct)}</code> ${pct}%`);
-    lines.push(`剩余可用: ${lft}`);
+    fl.push(`流量详情: ${gbFmt(used)} / ${gbFmt(total)}`);
+    fl.push(`使用进度: [${bar(pct)}] ${pct}%`);
+    fl.push(`剩余可用: ${gbFmt(left)}`);
   } else if (used) {
-    lines.push(`流量详情: 已用 ${hum(used)}`);
-    lines.push('使用进度: <i>未知（源站未返回总量）</i>');
-    lines.push('剩余可用: <i>未知 · 可点下方「✍️ 设置流量」手动填</i>');
+    fl.push(`流量详情: 已用 ${gbFmt(used)}`);
+    fl.push('使用进度: <i>未知（源站未返回总量）</i>');
+    fl.push('剩余可用: <i>未知 · 可点下方「✍️ 设置流量」手动填</i>');
   } else {
-    lines.push('流量详情: <i>未知</i>');
-    lines.push('使用进度: <i>未知</i>');
-    lines.push('剩余可用: <i>未知 · 可点下方「✍️ 设置流量」手动填</i>');
+    fl.push('流量详情: <i>未知</i>');
+    fl.push('使用进度: <i>未知</i>');
+    fl.push('剩余可用: <i>未知 · 可点下方「✍️ 设置流量」手动填</i>');
   }
 
-  // ── 到期区块 ──
   if (never) {
-    lines.push('过期时间: ♾ 长期有效（手动设定）');
-    lines.push('剩余时间: ♾ 长期有效');
+    fl.push('过期时间: 长期有效');
+    fl.push('剩余时间: 长期有效');
   } else if (exp) {
     const d = daysLeft(exp);
-    lines.push(`过期时间: ${date(exp)}${manual ? ' ✍️' : ''}`);
-    lines.push(`剩余时间: ${d < 0 ? `<b>已过期 ${-d} 天</b>` : d === 0 ? '<b>今天到期</b>' : `${d} 天`}`);
+    fl.push(`过期时间: ${date(exp)}${manual ? ' ✍️' : ''}`);
+    fl.push(`剩余时间: ${d < 0 ? `已过期 ${-d} 天` : d === 0 ? '今天到期' : `${d} 天`}`);
+  } else if (f.expireHint) {
+    fl.push(`过期时间: ${esc(f.expireHint)}`);
+    fl.push(`剩余时间: ${esc(f.expireHint)}`);
+  } else if (f.ok === true && (total || used || f.hasInfo)) {
+    // 源站给了流量信息但 expire=0（标准含义=不限期）→ 按长期有效展示（对齐卡片样式）
+    fl.push('过期时间: 长期有效');
+    fl.push('剩余时间: 长期有效');
   } else {
-    lines.push('过期时间: <i>未知（源站未提供）</i>');
-    lines.push('剩余时间: <i>未知 · 可点下方「📅 设置到期」手动填</i>');
+    fl.push('过期时间: <i>未知（源站未提供）</i>');
+    fl.push('剩余时间: <i>未知 · 可点下方「📅 设置到期」手动填</i>');
   }
+
+  const protoTxt = protoDistText(allNodes);
+  if (protoTxt) fl.push(`协议分布: ${esc(protoTxt)}`);
+  const updTs = Number(f.checkedAt || f.lastOkAt || subObj?.ts || 0);
+  if (updTs) fl.push(`更新时间: ${dateTimeCST(updTs)}`);
+
+  lines.push(`<blockquote>${fl.join('\n')}</blockquote>`);
 
   // ── 健康状态：只在拉取出问题时显示，正常订阅不占版面 ──
   const health = subObj && (f.err || f.ok !== true) ? subHealth(subObj) : null;
@@ -11359,53 +12294,30 @@ async function detailPayload(cid, entry) {
     if (subObj) lines.push(noticeLineOf(subObj).trim());
   }
 
-  // ── 原订阅链接 ──
-  const sourceSubs = entrySubs(cid, entry);
-  lines.push('');
-  if (entry.kind === 'agg') {
-    lines.push(`🔗 原链接 (${sourceSubs.length} 个):`);
-    if (sourceSubs.length) {
-      for (const [i, s] of sourceSubs.slice(0, 3).entries()) {
-        lines.push(`${i + 1}. ${esc(short(subTitle(s), 18))}`);
-        lines.push(s.url ? `<code>${esc(s.url)}</code>` : '<i>本地导入</i>');
-      }
-      if (sourceSubs.length > 3) lines.push(`<i>…另有 ${sourceSubs.length - 3} 个原链接</i>`);
-    } else {
-      lines.push('<i>聚合内均为本地导入，无原链接</i>');
-    }
-  } else {
-    lines.push('🔗 原链接:');
-    lines.push(subObj?.url ? `<code>${esc(subObj.url)}</code>` : '<i>本地导入</i>');
-  }
-
-  // ── 节点信息（可展开引用块，对齐 Python bot）──
-  // 优先复用已保存正文，避免每次开详情都重新抓源站。
-  const { nodes: allNodes, errors: nodeErrors } = await collectEntryNodes(cid, entry);
-  // 2026-10-28：详情文本用本次解析结果，按钮却读 flow.nodes 缓存，两者不同源会打架
-  // （历史 YAML 解析 bug 把 6 写进了缓存）。这里统一以本次解析为准，并回写自愈。
-  const nodeTotal = allNodes.length || nodes;
-  if (subObj && allNodes.length && Number(subObj.flow?.nodes || 0) !== allNodes.length) {
-    subObj.flow = { ...(subObj.flow || {}), nodes: allNodes.length };
-    persist();
-  }
-  // 展示上限按字符预算算：TG 单消息 4096 字符，留足空间给原链接与按钮
+  // ── 节点列表（可展开引用块；永久官网从正文占位节点里取）──
+  const siteUrl = siteUrlOfNodes(allNodes);
+  const listNodes = allNodes.filter((n) => !SITE_NODE_RX.test(cleanName(n?.name || '')));
   const displayLimit = 35;
-  lines.push('');
   let nodeBlockIdx = -1;
+  const buildNodeBlock = (count) => {
+    const arr = [`📡 节点列表 (${nodeTotal} 个，支持下拉展开):`];
+    if (siteUrl) arr.push(`永久官网: ${esc(siteUrl)}`);
+    for (const n of listNodes.slice(0, count)) arr.push(`· ${esc(cleanName(n?.name || '') || '(未命名)')}`);
+    if (listNodes.length > count) arr.push(`<i>…另有 ${listNodes.length - count} 个 · 点下方「📦 节点列表」看全部</i>`);
+    return `<blockquote expandable>${arr.join('\n')}</blockquote>`;
+  };
   if (allNodes.length) {
-    const shown = allNodes.slice(0, displayLimit).map(n => {
-      return nodeDetailLine(n);
-    });
-    if (allNodes.length > displayLimit) {
-      shown.push(`<i>…另有 ${allNodes.length - displayLimit} 个 · 点下方浏览全部节点</i>`);
-    }
-    nodeBlockIdx = lines.length + 1;
-    lines.push(`📡 节点信息 (${allNodes.length} 个，支持下拉展开):`);
-    lines.push(`<blockquote expandable>${shown.join('\n')}</blockquote>`);
+    nodeBlockIdx = lines.length;
+    lines.push(buildNodeBlock(displayLimit));
   } else {
+    // 2026-12-04：慢源/超时只是这一次没抓到，不能把缓存里已知的节点数说成 0。
     const cnt = nodes || 0;
-    lines.push(`📡 节点信息 (${cnt} 个):`);
-    lines.push('<i>未能解析节点详情，点下方「📡 浏览全部节点」重试</i>');
+    lines.push(`📡 节点列表 (${cnt} 个):`);
+    if (nodeErrors.length && /超时/.test(nodeErrors.join(' ')) && cnt > 0) {
+      lines.push(`<i>这次没来得及抓全（已缓存 ${cnt} 个），点下方「📡 浏览全部节点」重试</i>`);
+    } else {
+      lines.push('<i>未能解析节点详情，点下方「📡 浏览全部节点」重试</i>');
+    }
     if (nodeErrors.length) lines.push(`<i>抓取提示: ${esc(short(nodeErrors[0], 60))}</i>`);
   }
 
@@ -11419,20 +12331,13 @@ async function detailPayload(cid, entry) {
   // 原链接和节点名都可能很长：按实际渲染长度回缩节点预览，避免 4096 字符上限。
   let detailText = lines.join('\n');
   if (detailText.length > 3900 && nodeBlockIdx >= 0) {
-    const renderNodeBlock = (count) => {
-      const shown = allNodes.slice(0, count).map(nodeDetailLine);
-      if (allNodes.length > count) {
-        shown.push(`<i>…另有 ${allNodes.length - count} 个 · 点下方浏览全部节点</i>`);
-      }
-      return `<blockquote expandable>${shown.join('\n')}</blockquote>`;
-    };
     for (let count = displayLimit; count >= 1; count--) {
-      lines[nodeBlockIdx] = renderNodeBlock(count);
+      lines[nodeBlockIdx] = buildNodeBlock(count);
       detailText = lines.join('\n');
       if (detailText.length <= 3900) break;
     }
     if (detailText.length > 4000) {
-      lines[nodeBlockIdx] = `<blockquote expandable><i>节点过多，点下方浏览全部 ${allNodes.length} 个节点</i></blockquote>`;
+      lines[nodeBlockIdx] = `<blockquote expandable>📡 节点列表 (${nodeTotal} 个)\n<i>节点过多，点下方「📦 节点列表」浏览全部</i></blockquote>`;
       detailText = lines.join('\n');
     }
   }
@@ -11651,7 +12556,7 @@ async function sendUpdateReportFiles(cid, g, total) {
       });
       let r = await sendOnce();
       if (!r || r.ok !== true) {
-        console.error(`sendUpdateReportFiles: ${name} 首次失败，重试一次`, JSON.stringify(r || {}).slice(0, 160));
+        console.error(`sendUpdateReportFiles: ${name} 首次失败，重试一次`, tgStatus(r));
         r = await sendOnce();
         if (!r || r.ok !== true) console.error(`sendUpdateReportFiles: ${name} 仍然失败，跳过`);
       }
@@ -12117,7 +13022,10 @@ function slWantsHtmlPicker(ua) {
         // 2026-10-29：单订阅的节点列表也要过排除名单（删除不可用后不该再显示）
         if (entry.kind !== 'agg') {
           const curN = subsOf(entry.cid).find(x => x.name === entry.name);
-          if (curN) nodes = applyExcludes(curN.name, nodes);
+          if (curN) {
+            if (curN.nameUnify && nodes.length) nodes = unifyNodeNames(nodes).nodes;
+            nodes = applyExcludes(curN.name, nodes);
+          }
         }
         let html = renderNodeFragment(entry, nodes, err);
         const gz = /gzip/.test(String(req.headers?.['accept-encoding'] || '')) && html.length > 2048;
@@ -12274,7 +13182,7 @@ function slWantsHtmlPicker(ua) {
       } catch (err) {
         // Keep the request fallback path intact, but expose the reason instead
         // of silently turning a local generator failure into a 302.
-        console.error(`local format fallback failed: entry=${entry.code} target=${target} error=${err?.message || err}`);
+        console.error(`local format fallback failed: format=${TARGET_KEYS.includes(target) ? target : "other"}`);
       }
     }
     // Clash 系 / Surge / Loon / QX / Surfboard：Sub-Store 只输出节点片段，缺结构段会导致
@@ -12300,10 +13208,10 @@ function slWantsHtmlPicker(ua) {
         // source is healthy; relying on `added` also drops valid configs when
         // the completion helper returns a populated body with `added=false`.
         const sourceBuilt = await buildFromSourceNodes(entry, target).catch((err) => {
-          console.error(`local source build failed: entry=${entry.code} target=${target} error=${err?.message || err}`);
+          console.error(`local source build failed: format=${TARGET_KEYS.includes(target) ? target : "other"}`);
           return null;
         });
-        console.log(`local source build: entry=${entry.code} target=${target} ok=${!!sourceBuilt?.body} count=${sourceBuilt?.count || 0}`);
+        console.log(`local source build: format=${TARGET_KEYS.includes(target) ? target : "other"} ok=${!!sourceBuilt?.body} count=${sourceBuilt?.count || 0}`);
         if (sourceBuilt?.body) {
           let built = sourceBuilt;
           if (PROXY_SECTION_TARGETS[tkey]) {
@@ -12371,7 +13279,7 @@ function slWantsHtmlPicker(ua) {
         if (!r.ok) {
           // Temporary diagnostic: distinguish upstream producer failure from
           // local fallback failure without leaking subscription contents.
-          console.error(`producer failed: entry=${entry.code} target=${target} status=${r.status}`);
+          console.error(`producer failed: format=${TARGET_KEYS.includes(target) ? target : "other"} status=${r.status}`);
         }
         // Sub-Store 对"含私有 type 且解析后无有效节点"的订阅直接 500，
         // 所以不能只在 r.ok 时处理；Clash 系一律尝试补全 + 私有 type 回退。
@@ -12552,7 +13460,7 @@ function slWantsHtmlPicker(ua) {
       } catch (err) {
         // Keep the legacy redirect fallback, but expose enough context to
         // distinguish a producer outage from a local-builder regression.
-        console.error(`download fallback failed: entry=${entry.code} target=${target} error=${err?.stack || err?.message || err}`);
+        console.error(`download fallback failed: format=${TARGET_KEYS.includes(target) ? target : "other"}`);
       }
     }
     // SEC-02b: 其余格式改为本地代理转发——/download/ 公网已 444，
@@ -12573,11 +13481,11 @@ function slWantsHtmlPicker(ua) {
         res.writeHead(200, pheaders);
         return res.end(body);
       }
-      console.error(`proxy forward failed: entry=${entry.code} target=${target} status=${prox.status}`);
+      console.error(`proxy forward failed: format=${TARGET_KEYS.includes(target) ? target : "other"} status=${prox.status}`);
       res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
       return res.end("Sub-Store upstream error, please retry later");
     } catch (proxErr) {
-      console.error(`proxy forward error: entry=${entry.code} target=${target} ${proxErr?.message || proxErr}`);
+      console.error(`proxy forward error: format=${TARGET_KEYS.includes(target) ? target : "other"}`);
       res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
       return res.end("Sub-Store upstream error, please retry later");
     }
@@ -12679,6 +13587,7 @@ function cacheExitProbe(code, data) {
 const CN_CTL = process.env.CN_CTL || 'python3 /opt/cn-retest/ctl.py';
 const CN_QUEUE_TTL_MS = 24 * 3600 * 1000;   // 任务/结果保留 24h
 const cnRunning = new Set();                 // 正在复测的 code（防连点）
+const cnLockAt = new Map();                  // 2026-11-29 锁时间戳，用于识别泄漏锁
 const cnSeen = new Set();                    // 已推送过的结果 id（防重复编辑）
 
 // 2026-10-25：部署检测。ctl.py 被删后（实测 /opt/cn-retest 整个目录消失），
@@ -12698,7 +13607,10 @@ function cnAvailable() {
 
 // 执行器（手机侧）是否在线：看 ctl.py stats 的 last_claim_at / last_complete_at。
 // 结果缓存 30s，避免每次渲染报告都 fork 一个 python。
-const CN_ONLINE_WINDOW_MS = 24 * 3600 * 1000;
+// 2026-12-02 修复：24h 窗口太宽 —— 手机执行器停摆 11.8 小时仍被当成「在线」，
+// 任务投进队列无人领取，用户点延迟测试干等 4~6 分钟只拿到「延迟测试超时」。
+// 执行器是 20s 级轮询，10 分钟无任何活动即判离线，走 VPS 兜底立刻出结果。
+const CN_ONLINE_WINDOW_MS = 10 * 60 * 1000;
 let cnStatsCache = { ts: 0, stats: null };
 function cnStats() {
   if (!cnAvailable()) return null;
@@ -12717,7 +13629,8 @@ function cnStats() {
 function cnConsumerOnline() {
   const st = cnStats();
   if (!st) return false;
-  const last = Math.max(Number(st.last_claim_at) || 0, Number(st.last_complete_at) || 0);
+  // 2026-11-29：必须算上心跳。队列空时 claim/complete 都不更新，只看这两个会误判离线
+  const last = Math.max(Number(st.last_heartbeat_at) || 0, Number(st.last_claim_at) || 0, Number(st.last_complete_at) || 0);
   return last > 0 && Date.now() - last < CN_ONLINE_WINDOW_MS;
 }
 const CN_MISSING_TEXT = '📶 <b>延迟测试暂不可用</b>\n\n'
@@ -12867,20 +13780,39 @@ async function cnSubmit(cid, entry, mid) {
   // 2026-10-29：延迟测试不再预跑 VPS 内核，这里允许没有本地结果，
   // cnEnqueue 会自动从订阅拉 Clash 配置取节点原文。
   const c = speedCache.get(entry.code) || speedResultOf(entry.code) || { ok: [], dead: [] };
-  if (cnRunning.has(entry.code)) return { parse_mode: 'HTML', text: '⏳ 该订阅的延迟测试正在进行中…' };
+  // 2026-11-29：锁加时间戳，超过 12 分钟视为泄漏，自动放行
+  if (cnRunning.has(entry.code)) {
+    const t0 = (cnLockAt.get(entry.code) || 0);
+    if (Date.now() - t0 < 3 * 60 * 1000) {
+      return { parse_mode: 'HTML', text: '⏳ 该订阅的延迟测试正在进行中…' };
+    }
+    cnRunning.delete(entry.code);
+    cnLockAt.delete(entry.code);
+  }
   cnRunning.add(entry.code);
+  cnLockAt.set(entry.code, Date.now());
   try {
     const r = await cnEnqueue(cid, entry, c);
     if (!r.ok) {
       cnRunning.delete(entry.code);
+      cnLockAt.delete(entry.code);
       // 队列控制器缺失/不可执行时，直接给部署提示而不是 shell 原文
       if (!cnAvailable() || /can't open file|No such file|not found/i.test(String(r.why || ''))) {
         return { parse_mode: 'HTML', disable_web_page_preview: true, text: CN_MISSING_TEXT };
       }
-      return { parse_mode: 'HTML', text: `❌ <b>提交失败</b>\n<blockquote>${esc(r.why || '')}</blockquote>` };
+      return { parse_mode: 'HTML', disable_web_page_preview: true,
+        text: '❌ <b>延迟测试提交失败</b>' + String.fromCharCode(10)
+          + `<blockquote>${esc(r.why || '未知原因')}</blockquote>` + String.fromCharCode(10)
+          + String.fromCharCode(10) + '<i>点下面重试，或先把订阅刷新一次再测。</i>',
+        reply_markup: { inline_keyboard: [[{ text: '🔄 重试', callback_data: `speed:${entry.code}` }],
+                                          [{ text: '⬅️ 返回', callback_data: `back:${entry.code}` }]] } };
     }
     DB.cnjobs = DB.cnjobs || {};
-    DB.cnjobs[cnResultKey(entry)] = { id: r.id, ts: Date.now(), mid, cid, title: dispTitle(entry), nodes_count: r.nodes, snapshot: r.snapshot };
+    // 2026-11-29：新任务必须清掉上一次的结果，否则 cnres 里的旧报告会被当成
+    // 本次结果（cnResultFor 命中旧值就不再查队列），用户永远看不到新数据。
+    if (DB.cnres) delete DB.cnres[cnResultKey(entry)];
+    DB.cnjobs[cnResultKey(entry)] = { id: r.id, ts: Date.now(), mid, cid, title: dispTitle(entry), nodes_count: r.nodes, snapshot: r.snapshot, pushed: 0, reported: 0 };
+    console.log('[cn-submit] nodes=' + r.nodes + ' resCleared=' + !DB.cnres?.[cnResultKey(entry)]);
     // 防膨胀：只保留最近 30 条
     const jk = Object.keys(DB.cnjobs);
     if (jk.length > 30) {
@@ -12889,7 +13821,7 @@ async function cnSubmit(cid, entry, mid) {
     }
     persist();
     // 不立刻释放锁：等结果回来/超时后由轮询释放
-    const lockTimer = setTimeout(() => cnRunning.delete(entry.code), 10 * 60 * 1000);
+    const lockTimer = setTimeout(() => { cnRunning.delete(entry.code); cnLockAt.delete(entry.code); }, 3 * 60 * 1000);
     if (lockTimer.unref) lockTimer.unref();
     const kb = { inline_keyboard: [[{ text: '🔄 刷新结果', callback_data: `cnresult:${entry.code}` }],
                                    [{ text: '⬅️ 返回延迟测试报告', callback_data: `back:${entry.code}` }]] };
@@ -12899,11 +13831,15 @@ async function cnSubmit(cid, entry, mid) {
       ? cnReportText(entry, { id: r.id, nodes_count: r.nodes }, 'running')
       : [
         `🇨🇳 <b>已入队</b>（任务 ${esc(r.id)}）`,
-        `<i>${r.nodes} 个节点已进入队列。</i>`,
+        `<i>${r.nodes} 个节点已进入队列，等手机上线即自动开测。</i>`,
         '',
         '<blockquote>⚠️ 手机侧执行器当前不在线（24 小时内无活动）。',
         '任务会一直排队，等它上线后自动跑完并回填本消息。</blockquote>',
       ].join('\n');
+    // 后台边等边查：结果一到立刻填回这条消息（跟 Python bot 一致）
+    const _jk = cnResultKey(entry), _job = DB.cnjobs[_jk];
+    setTimeout(() => { cnWaitResult(cid, _jk, _job, mid).catch((e) => console.error('cnWaitResult:', e.message)); }, 500);
+    cnKickPoll(cid);
     return { parse_mode: 'HTML', disable_web_page_preview: true, text, reply_markup: kb };
   } catch (e) {
     cnRunning.delete(entry.code);
@@ -12922,6 +13858,21 @@ function cnResultToSpeed(res, entry, meta) {
   }
   ok.sort((a, b) => a.delay - b.delay);
   const snap = (meta && meta.snapshot) || [];
+  // 队列回传的是 n1/n2… 序号，按序号把真实节点名和原文补回来
+  if (snap.length && list.length) {
+    for (const r of [...ok, ...dead]) {
+      const m = /^n(\d+)$/.exec(String(r.rawname || ''));
+      if (m) {
+        const raw = snap[Number(m[1]) - 1];
+        if (raw) {
+          if (!r.orig) r.orig = raw;
+          // 快照是 Clash 原文的 YAML flow 片段，直接抠 name 字段（parseNodes 不认单行片段）
+          const q = /"name"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw) || /\bname\s*:\s*["']?([^,"'{}]+)/.exec(raw);
+          if (q) r.rawname = q[1];
+        }
+      }
+    }
+  }
   // 快照里的原文按 server:port 回填，供删除/导出精确匹配
   if (snap.length) {
     const byEp = new Map();
@@ -12963,25 +13914,135 @@ async function cnShowResult(cid, entry, mid) {
   return { parse_mode: 'HTML', disable_web_page_preview: true, text: cnReportText(entry, res, 'done'), reply_markup: { inline_keyboard: rows } };
 }
 
+// 取到结果后统一收尾：存结果、放锁、编辑回原消息。轮询和「边等边查」共用这一份。
+async function cnFinishJob(key, job, r) {
+  const wasTimedOut = job.failed === 'timeout';
+  job.done = true;
+  job.failed = null;
+  job.pushed = 1;      // 2026-11-29：标记已推送，轮询不会再重复补推
+  job.reported = 1;
+  persist();
+  if (wasTimedOut) console.log('cn-retest late result: ' + job.id);
+  const code = key.replace(/^cn_/, '');
+  cnRunning.delete(code);
+  cnLockAt.delete(code);
+  const entry = { kind: 'sub', cid: job.cid, name: '', code, title: job.title };
+  cnSaveResult(entry, r, job);
+  if (job.cid && job.mid) {
+    if ((r.results || []).length || (job.snapshot || []).length) {
+      const payload = speedReportPayload(job.cid, entry, cnResultToSpeed(r, entry, job));
+      // 2026-12-02：执行器所在设备可能挂着代理（出口在境外），报告必须写出真实
+      // 出口，否则用户会把绕路延迟当成国内直连，直接判定「测试不对」。
+      const _ex = (r && r.exit) || {};
+      const _exDesc = [_ex.country, _ex.city, _ex.isp, _ex.ip].map((x) => String(x || '').trim()).filter(Boolean).join(' · ');
+      if (_exDesc) {
+        payload.text = '🌐 <i>出口：' + esc(_exDesc) + '（执行器所在设备实际出网）</i>'
+          + String.fromCharCode(10) + String.fromCharCode(10) + payload.text;
+      }
+      const _ed = await editMsg(job.cid, job.mid, payload).catch((e) => ({ ok: false, error: e.message }));
+      if (!_ed || !_ed.ok) {
+        console.error('cn-retest report edit failed, fallback sendMessage: ' + tgStatus(_ed));
+        await tgCall('sendMessage', { chat_id: job.cid, ...payload }).catch(() => {});
+      }
+    } else {
+      await editMsg(job.cid, job.mid, {
+        parse_mode: 'HTML', disable_web_page_preview: true,
+        text: '⚠️ <b>没有测到节点</b>' + String.fromCharCode(10) + '<blockquote>这条订阅没取到节点原文，可能已失效或正在刷新。</blockquote>' + String.fromCharCode(10) + '<i>先把订阅刷新一次，再点延迟测试。</i>',
+      }).catch(() => {});
+    }
+  }
+  console.log('cn-retest ' + job.id + ' done: alive=' + r.alive + '/' + (job.nodes_count || '?'));
+  console.log('cn-retest filled back: results=' + (r.results||[]).length + ' snap=' + (job.snapshot||[]).length);
+  return true;
+}
+
+// 2026-11-29：跟 Python bot 的 latency_probe 对齐 —— 提交后就在原地边等边查，
+// 结果一到立刻填回消息，不再依赖 4 秒一轮的全局定时器（那个还要等超时预算）。
+const _cnKickPollers = new Set();
+function cnKickPoll(cid) {
+  if (_cnKickPollers.has(cid)) return;
+  _cnKickPollers.add(cid);
+  setTimeout(() => {
+    _cnKickPollers.delete(cid);
+    cnPollResults(cid).catch((e) => console.error('cnKickPoll:', e.message));
+  }, 0);
+}
+
+async function cnWaitResult(cid, key, job, mid) {
+  // 45 节点实测 ≈100 秒（12 并发 × 3 次采样）；多给 1.5 倍余量
+  const budgetMs = 90000 + Math.ceil((job.nodes_count || 0) / 12) * 25000;
+  const t0 = Date.now();
+  while (Date.now() - t0 < budgetMs) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const cur = (DB.cnjobs || {})[key];
+    if (cur && cur.done && !cur.failed) return;      // 定时器已经先收尾了
+    let r = null;
+    try { r = await cnResultOf(job.id); } catch (e) { r = null; }
+    console.log('cnWaitResult tick: got=' + (r ? (r.results || []).length : 'null'));
+    if (r) {
+      const live = (DB.cnjobs || {})[key] || job;
+      if (mid) live.mid = mid;
+      await cnFinishJob(key, live, r);
+      console.log('cnWaitResult filled res=' + (r.results || []).length);
+      return;
+    }
+  }
+  // 到点还没结果：交给定时器兜底（会按节点数判超时），这里只更新一次提示
+  const cur = (DB.cnjobs || {})[key];
+  if (cur && cur.mid) {
+    await editMsg(cid, cur.mid, {
+      parse_mode: 'HTML', disable_web_page_preview: true,
+      text: '⏳ <b>还在跑</b>' + String.fromCharCode(10) + '<i>节点多的时候会慢一些，结果一到就自动填进来，不用再点。</i>',
+      reply_markup: { inline_keyboard: [[{ text: '🔄 刷新结果', callback_data: 'cnresult:' + key.replace(/^cn_/, '') }]] },
+    }).catch(() => {});
+  }
+}
+
 // 后台轮询：有未完成任务的用户，结果好了就编辑回消息
 async function cnPollResults() {
   const jobs = DB.cnjobs || {};
   for (const [key, job] of Object.entries(jobs)) {
-    if (!job || !job.id || job.done) continue;
+    if (!job || !job.id) continue;
+    // 已经收尾（done）的任务，只要结果晚到/漏推，都要补填回原消息，不能烂在队列里
+    // 2026-11-29 修复：旧逻辑 failed !== 'timeout' 直接 continue，导致
+    //   「任务 done=true 但从来没推送过报告」的结果永久滞留（reported 字段形同虚设）。
+    if (job.done && job.reported) continue;
+    if (job.done && job.failed === 'timeout' && Date.now() - (job.timedOutAt || 0) > 6 * 60 * 60 * 1000) {
+      job.reported = 1;
+      persist();
+      continue;
+    }
     try {
       const r = await cnResultOf(job.id);
-      if (!r) continue;   // 还没好
-      job.done = true;
-      persist();
-      const entry = { kind: 'sub', cid: job.cid, name: '', code: key.replace(/^cn_/, ''), title: job.title };
-      cnSaveResult(entry, r, job);
-      cnRunning.delete(entry.code);
-      // 编辑回原消息：统一显示国内实测报告
-      if (job.cid && job.mid) {
-        const payload = speedReportPayload(job.cid, entry, cnResultToSpeed(r, entry, job));
-        await editMsg(job.cid, job.mid, payload).catch(() => {});
+      if (!r) {
+        // 2026-11-29 修复锁泄漏：以前这里直接 continue，只要手机执行器没上线
+        // 或 ssh 抖动，job 就永远跑不完，cnRunning 永久占着，用户点按钮只会
+        // 看到「延迟测试正在进行中」。现在超过 12 分钟强制收尾释放锁。
+        const age = Date.now() - (job.ts || 0);
+        // 2026-11-30：与 cnWaitResult 同一口径（20 并发）。旧的 /12 公式
+        // 会在结果回传前先判超时，报告没人填，用户只能看到「还在进行中」。
+        const budget = 240000 + Math.ceil((job.nodes_count || 0) / 20) * 15000;
+        if (age > budget) {
+          if (job.timedOutAt) continue;   // 已经判过超时，别每轮重复刷
+          job.failed = 'timeout';
+          job.timedOutAt = Date.now();
+          job.done = true;
+          persist();
+          cnRunning.delete(key.replace(/^cn_/, ''));
+          console.error('cn-retest timeout: ' + job.id);
+          if (job.cid && job.mid) {
+            await editMsg(job.cid, job.mid, {
+              parse_mode: 'HTML', disable_web_page_preview: true,
+              text: '⚠️ <b>延迟测试超时</b>' + String.fromCharCode(10) +
+                    '<i>执行器没有在预期时间内回传结果。点「刷新结果」再取一次，结果到了也会自动补上。</i>',
+              reply_markup: { inline_keyboard: [[{ text: '🔄 刷新结果', callback_data: 'cnresult:' + key.replace(/^cn_/, '') }],
+                                                [{ text: '⬅️ 返回', callback_data: 'back:' + key.replace(/^cn_/, '') }]] },
+            }).catch(() => {});
+          }
+        }
+        continue;
       }
-      console.log(`cn-retest ${job.id} done: alive=${r.alive}/${job.nodes_count || '?'}`);
+      await cnFinishJob(key, job, r);
     } catch (e) { console.error('cnPollResults:', e.message); }
   }
 }
@@ -13300,6 +14361,22 @@ async function speedTestEntry(entry, onProgress) {
   const originalTotal = raws.length;
   let truncated = 0;
   if (raws.length > SPEED_MAX_NODES) { truncated = raws.length - SPEED_MAX_NODES; raws = raws.slice(0, SPEED_MAX_NODES); }
+
+  // 2026-12-18：nameUnify 订阅 —— 测速前先把节点名换成统一名（与卡片/导出同源）
+  // 2026-12-25：DL 正文已由 buildFromSourceNodes 统一过名（带服务商/协议）。以前无条件
+  // 再 unify 一次且只传 {name} → 「🇸🇬 新加坡 Oracle hysteria2 01」被压成「🇸🇬 新加坡 01」
+  // （丢服务商/协议 + 重新编号），报告与卡片对不上，「删除不可用」按名字全落空。
+  // 现在：已是统一名就跳过；回落正文（原名）才统一，且带 server/type 与卡片同源。
+  if (entry.kind === 'sub') {
+    const _su = subsOf(entry.cid).find((x) => x.name === entry.name);
+    if (_su && _su.nameUnify && raws.length && raws.some((t) => !isUnifiedNodeName(proxyEntryName(t)))) {
+      const _u = unifyNodeNames(raws.map((t) => {
+        const _p = parseNodes('proxies:\n' + t)[0] || {};
+        return { name: proxyEntryName(t), server: _p.server, type: _p.type };
+      }));
+      raws = raws.map((t, i) => renameProxyEntry(t, _u.nodes[i].name));
+    }
+  }
 
   // 2. 统一改名为 n1..nN(规避重名/零宽字符/长度超限)
   const items = raws.map((t, i) => ({
@@ -14696,7 +15773,7 @@ async function sendProbeImages(cid, entry, data, opts = {}) {
       try { fs.rmSync(files[i], { force: true }); } catch { /* ignore */ }
     }
     if (!r || r.ok === false) {
-      console.error('sendPhoto failed:', JSON.stringify(r || {}).slice(0, 200));
+      console.error('sendPhoto failed:', tgStatus(r));
       return false;
     }
   }
@@ -14770,7 +15847,7 @@ async function sendProbeRich(cid, mid, entry, data, opts = {}) {
     if (r && r.ok !== false && mid) await tgCall('deleteMessage', { chat_id: cid, message_id: mid }).catch(() => {});
   }
   if (!r || r.ok === false) {
-    console.error('sendRichMessage failed:', JSON.stringify(r || {}).slice(0, 300));
+    console.error('sendRichMessage failed:', tgStatus(r));
     return false;
   }
   return true;
@@ -14860,32 +15937,85 @@ function speedReportPayload(cid, entry, c) {
 // 延迟测试 UI 流程：直接投递到手机侧国内网络执行，结果回来自动回填同一条消息
 // 2026-10-29：不再用 VPS 的 mihomo 自测 —— 手机能不能连才是关键，一律以国内实测为准。
 async function runSpeedFlow(cid, entry, mid) {
-  // 2026-10-30 按需求改为「真实测速」：本地 mihomo 内核逐节点出网，
-  // 只有真能打通目标站点（HTTP 204）才计活，延迟是端到端耗时。
-  // 不再投递到手机侧队列（那边离线就只剩排队），结果立即可见。
+  // 2026-11-29 爸爸要求：延迟测试必须是「本机真实网络」出发，不是 VPS 挂代理自测。
+  // 所以默认走手机侧队列（cnSubmit → 手机 mihomo 用自己的网络实测 → 回填本消息）。
+  // 只有手机执行器离线时才退回 VPS 本地内核，并在报告里明确标注，不冒充国内实测。
   const upd = (payload) => editMsg(cid, mid, { parse_mode: 'HTML', disable_web_page_preview: true, ...payload });
+  // 2026-11-29：先给一帧「已收到」，后面不管排队/抓订阅/起内核多慢，用户都不会以为没反应
+  const ackPayload = {
+    parse_mode: 'HTML', disable_web_page_preview: true,
+    text: '⏳ <b>延迟测试已开始</b>' + String.fromCharCode(10)
+      + '<i>' + esc(dispTitle(entry)) + ' · 正在准备节点列表…</i>' + String.fromCharCode(10)
+      + String.fromCharCode(10) + '<i>本消息会自动更新为结果。</i>',
+    reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: `back:${entry.code}` }]] },
+  };
+  try { await upd(ackPayload); } catch {}
+  if (cnRunning.has(entry.code)) {
+    // 2026-11-29：锁超时自愈。轮询异常/执行器失联时锁会残留，超过 12 分钟视为泄漏
+    const t0 = cnLockAt.get(entry.code) || 0;
+    if (Date.now() - t0 < 3 * 60 * 1000) {
+      return upd({ text: '⏳ <b>该订阅的延迟测试正在进行中</b>' + String.fromCharCode(10) + '<i>等它跑完再点。</i>' });
+    }
+    cnRunning.delete(entry.code);
+    cnLockAt.delete(entry.code);
+  }
+  const online = cnAvailable() && cnConsumerOnline();
+  if (online) {
+    return await cnSubmit(cid, entry, mid);
+  }
+  // 2026-12-02 修复「延迟测试一直有问题」：离线时不再入队干等。
+  // 旧逻辑即使判定离线仍 cnSubmit，然后靠 cnPollResults 的预算判超时 ——
+  // 用户点一下等 4~6 分钟，最后只看到「延迟测试超时」，任务还烂在队列里。
+  // 新逻辑：离线直接落到下面的 VPS 兜底分支，立刻出结果并在报告顶部标注
+  // 「VPS 出口 · 不代表手机网络」；执行器恢复心跳后 10 分钟内自动切回手机实测。
+  // ── 回退：VPS 本地内核（非本机网络，报告里会标注）──
   if (speedProc) {
     return upd({ text: '⏳ <b>已有一次延迟测试在进行</b>' + String.fromCharCode(10) + '<i>等它跑完再点。</i>' });
   }
   if (!mihomoAvailable()) {
     return upd({ text: '⚠️ <b>延迟测试内核不可用</b>' + String.fromCharCode(10)
-      + `<code>${esc(MIHOMO_BIN)}</code> 不存在，无法做真实延迟测试。` });
+      + `<code>${esc(MIHOMO_BIN)}</code> 不存在，无法做真实延迟测试。` + String.fromCharCode(10)
+      + '<i>手机侧执行器也未上线，两种测法都跑不了。</i>' });
   }
   try {
     const c = await speedTestEntry(entry, async (text) => {
       try { await upd({ text }); } catch {}
     });
+    // 2026-12-03：兜底全零不冒充正常结果。
+    // 旧逻辑把 0 存活也 persist + 渲染，用户看到「0/158 = 0%」，
+    // 分不清是节点全死还是 VPS 兜底链路坏了（12-02 04:58 就这样连报三次）。
+    if (!(c.ok && c.ok.length)) {
+      const tot = (c.ok ? c.ok.length : 0) + (c.dead ? c.dead.length : 0);
+      return upd({
+        parse_mode: 'HTML', disable_web_page_preview: true,
+        text: '⚠️ <b>这次没测出可用节点</b>' + String.fromCharCode(10)
+          + `<i>VPS 兜底出口把 ${tot} 个节点全部判死，通常说明是兜底链路本身有问题，`
+          + '不是你这些节点真的全挂。</i>' + String.fromCharCode(10)
+          + String.fromCharCode(10)
+          + '<i>手机执行器上线后会自动改用本机网络实测，点「🔄 重新测试」再试一次。</i>',
+        reply_markup: { inline_keyboard: [[{ text: '🔄 重新测试', callback_data: 'speed:' + entry.code }]] },
+      });
+    }
     persistSpeedResult(entry.code, c);
-    return upd(speedReportPayload(cid, entry, c));
+    const payload = speedReportPayload(cid, entry, c);
+    // 明确告诉用户：这份结果来自 VPS 出口，不是他手机的网络
+    payload.text = '⚠️ <i>手机侧执行器离线，本次用 <b>VPS 出口</b> 测试，'
+      + '不代表你手机网络的连通性。</i>' + String.fromCharCode(10)
+      + String.fromCharCode(10) + payload.text;
+    return upd(payload);
   } catch (e) {
-    return upd({ text: '❌ <b>真实延迟测试失败</b>' + String.fromCharCode(10)
-      + esc(String((e && e.message) || e).slice(0, 180)) });
+    return upd({ parse_mode: 'HTML', text: '❌ <b>延迟测试没跑起来</b>' + String.fromCharCode(10)
+      + '<i>手机侧执行器离线，VPS 兜底启动内核也失败了。</i>' + String.fromCharCode(10)
+      + `<code>${esc(String((e && e.message) || e).slice(0, 160))}</code>` });
   }
 }
 
 // 导出「仅存活节点」为独立订阅
 async function exportAliveSub(cid, entry) {
-  const c = speedCache.get(entry.code);
+  // 2026-12-01：speedCache 只在内存里、且从未被 set 过（落库走 persistSpeedResult→DB.speed，
+  // 国内实测落 DB.cnres）。只读 map 的话「导出存活」永远报「已过期」——点导出必失败。
+  // 与 speedDeadList 统一口径：内存优先，其次 DB 里的国内实测 / 旧版自测结果。
+  const c = speedCache.get(entry.code) || speedResultOf(entry.code);
   if (!c) return { parse_mode: 'HTML', text: '⚠️ 延迟测试结果已过期，请重新测一次。' };
   if (!c.ok.length) return { parse_mode: 'HTML', text: '⚠️ 没有存活节点，无法导出。' };
   const name = `tg${cid}-alive`;
@@ -14992,7 +16122,7 @@ async function cnExportAlive(cid, entry) {
 }
 
 async function cleanDeadBundle(cid, entry) {
-  const c = speedCache.get(entry.code);
+  const c = speedCache.get(entry.code) || speedResultOf(entry.code);
   if (!c) return { parse_mode: 'HTML', text: '⚠️ 延迟测试结果已过期，请重新测一次。' };
   const b = bundleOf(cid);
   if (!b || !b.nodes?.length) return { parse_mode: 'HTML', text: '⚠️ 单节点合集不存在。' };
@@ -15122,17 +16252,59 @@ async function deleteDeadNodes(cid, entry) {
       .map((r) => `${r.server}:${r.port}|${String(r.rawname || r.name || '').trim()}`)
       .filter((k) => !k.endsWith('|')));
     const deadEp = new Set(dead.filter((r) => r.server).map((r) => `${r.server}:${r.port}`));
+    // 2026-12-25：nameUnify 之后测速结果的 rawname 是「统一名」（🇭🇰 香港 DMIT vless 01），
+    // 合集里存的还是原始 URI（名字=源站原名 NL_F佬_tls）。只按原名匹配 → 一个都对不上，
+    // 线上实测 112 节点 / 14 个不可用 → 「没有匹配到可删除的节点」。新增三套兜底：
+    //   ① server:port + 统一名（与卡片/导出同一套 unifyNodeNames）
+    //   ② 宽松身份指纹 type|server|port|secret|sni（不受 path 归一化差异影响）
+    //   ③ URL 型条目（https://host/path）按 host+path 对上 http 代理
+    const deadEpNameL = new Set(dead.filter((r) => r.server)
+      .map((r) => `${String(r.server).toLowerCase()}:${r.port}|${cleanName(String(r.rawname || r.name || ''))}`)
+      .filter((k) => !k.endsWith('|')));
+    const deadLoose = new Map();
+    const deadUrl = new Set();
+    for (const r of dead) {
+      let dn = null;
+      if (r.orig) { try { dn = parseNodes('proxies:\n' + String(r.orig)).find((x) => x && x.server) || null; } catch {} }
+      if (!dn && r.server) dn = { type: r.type, server: r.server, port: r.port, sni: r.sni };
+      const id = looseProxyId(dn);
+      if (id) deadLoose.set(id, (deadLoose.get(id) || 0) + 1);
+      const tp = String((dn && (dn.type || dn.protocol)) || '').toLowerCase();
+      if (dn && dn.server && (tp === 'http' || String(dn.server).includes('/'))) {
+        deadUrl.add(String(dn.server).toLowerCase().replace(/\/+$/, ''));
+      }
+    }
     const nodeEp = (u) => {
       const p = parseNodes(u)[0];
       if (!p || !p.server) return null;
       const nm = p.name || p.remark || '';
-      return { ep: `${p.server}:${p.port}`, nm };
+      return { ep: `${p.server}:${p.port}`, epL: `${String(p.server).toLowerCase()}:${p.port}`, nm, node: p };
     };
+    // 统一名索引：server:port|原名 → 统一名（nameUnify 订阅才建）
+    const uniNameByRaw = new Map();
+    if (sub.nameUnify) {
+      try {
+        const parsedAll = parseNodes((sub.nodes || []).join('\n'));
+        const _u = parsedAll.length ? unifyNodeNames(parsedAll) : null;
+        if (_u) {
+          for (let i = 0; i < parsedAll.length; i++) {
+            const p = parsedAll[i];
+            const nw = _u.nodes[i] && _u.nodes[i].name;
+            if (!p || !p.server || !nw) continue;
+            uniNameByRaw.set(`${String(p.server).toLowerCase()}:${p.port}|${cleanName(p.name || '')}`, cleanName(nw));
+          }
+        }
+      } catch (e) { console.error('deleteDeadNodes unify:', e?.message || e); }
+    }
     // 整组不可用的判定：该 server:port 下的所有节点都在本次不可用名单里
     const epTotal = new Map();
+    const looseTotal = new Map();
     for (const u of sub.nodes || []) {
       const k = nodeEp(u);
-      if (k) epTotal.set(k.ep, (epTotal.get(k.ep) || 0) + 1);
+      if (!k) continue;
+      epTotal.set(k.ep, (epTotal.get(k.ep) || 0) + 1);
+      const id = looseProxyId(k.node);
+      if (id) looseTotal.set(id, (looseTotal.get(id) || 0) + 1);
     }
     const deadEpCount = new Map();
     for (const r of dead) {
@@ -15144,11 +16316,25 @@ async function deleteDeadNodes(cid, entry) {
     sub.nodes = (sub.nodes || []).filter((u) => {
       if (deadOrig.has(String(u).trim())) return false;
       const k = nodeEp(u);
-      if (!k) return true;
-      if (!deadEp.has(k.ep)) return true;
-      if (deadEpName.has(`${k.ep}|${String(k.nm).trim()}`)) return false;
-      const wholeGroupDead = (deadEpCount.get(k.ep) || 0) >= (epTotal.get(k.ep) || 0);
-      return !wholeGroupDead;
+      if (!k) {
+        // URL 型条目（https://host/path）：对上 http 代理 server 的 host+path
+        const hp = urlHostPathOf(u);
+        return !(hp && deadUrl.has(hp));
+      }
+      if (deadEp.has(k.ep)) {
+        if (deadEpName.has(`${k.ep}|${String(k.nm).trim()}`)) return false;
+        const rawKey = `${k.epL}|${cleanName(k.nm)}`;
+        if (deadEpNameL.has(rawKey)) return false;
+        const nw = uniNameByRaw.get(rawKey);
+        if (nw && deadEpNameL.has(`${k.epL}|${nw}`)) return false;
+        const wholeGroupDead = (deadEpCount.get(k.ep) || 0) >= (epTotal.get(k.ep) || 0);
+        if (wholeGroupDead) return false;
+      }
+      // 宽松身份指纹：只有该指纹在合集里的节点全部在 dead 名单里才删（防误伤同 IP 存活节点）
+      const id = looseProxyId(k.node);
+      const tot = id ? (looseTotal.get(id) || 0) : 0;
+      if (id && tot && deadLoose.size && (deadLoose.get(id) || 0) >= tot) return false;
+      return true;
     });
     const removed = before - sub.nodes.length;
     if (!removed) {
@@ -15348,10 +16534,56 @@ if (!process.env.BOT_TEST && !NO_START && AUTO_FLOW_REFRESH) {
   setTimeout(autoFlowRefresh, 30000);
   setInterval(autoFlowRefresh, AUTO_FLOW_REFRESH_MINUTES * 60 * 1000);
 }
+// 2026-12-18：后台补查节点服务商（ASN）——存量订阅补了 nameUnify 之后，
+// 每分钟查 300 个还没服务商的 server（ip-api 批量 3 次/分钟，在限流内），
+// 查到就 persist：名字从「🇭🇰 香港 01」补成「🇭🇰 香港 DMIT 01」。
+let providerWarmBusy = false;
+async function providerWarmTick() {
+  if (providerWarmBusy) return 0;
+  providerWarmBusy = true;
+  try {
+    const missing = new Set();
+    for (const arr of Object.values(DB.users || {})) {
+      for (const s of arr || []) {
+        if (!s.nameUnify) continue;
+        let raw = s.flow && s.flow.raw;
+        // 2026-12-20：bundle（自建合集）没有 flow.raw，节点在 s.nodes（URI 字符串数组）里
+        if (!raw && Array.isArray(s.nodes) && s.nodes.length) raw = s.nodes.join('\n');
+        if (!raw) continue;
+        let nodes = [];
+        try { nodes = parseNodes(raw); } catch { continue; }
+        for (const n of nodes) {
+          const h = String(n.server || '').trim().toLowerCase();
+          if (h && !providerOfHost(h)) {
+            const c = asnCacheOf()[h];
+            // 2026-12-20：p 为空但有 cc 的缓存也算查过，别每轮重复请求 ip-api
+            if (!(c && c.cc && Date.now() - Number(c.ts || 0) < ASN_TTL_MS)) missing.add(h);
+          }
+        }
+      }
+    }
+    if (!missing.size) return 0;
+    const batch = [...missing].slice(0, 600).map((h) => ({ server: h }));
+    const n = await warmProviders(batch);
+    if (n) console.log('provider-warm:', n, 'ok, remaining hosts', Math.max(0, missing.size - batch.length));
+    return n;
+  } catch { return 0; }
+  finally { providerWarmBusy = false; }
+}
+if (!process.env.BOT_TEST && !NO_START) {
+  setTimeout(providerWarmTick, 8000);
+  setInterval(providerWarmTick, 60000);
+}
 // 国内延迟测试结果轮询（20s 一次；有任务才真查，无任务零开销）
 if (!process.env.BOT_TEST && !NO_START) {
-  setInterval(cnPollResults, 20000);
-  setTimeout(cnPollResults, 8000);
+  // 2026-11-29：20 秒一轮 → 4 秒一轮。手机执行器跑完就立刻把结果填回消息
+  // 只在有未收尾任务时才拉队列，省掉每 4 秒一次 fork python
+  setInterval(() => {
+    const jobs = DB.cnjobs || {};
+    if (!Object.values(jobs).some((j) => j && j.id && (!j.done || j.failed === 'timeout'))) return;
+    cnPollResults().catch(() => {});
+  }, 4000);
+  setTimeout(cnPollResults, 4000);
 }
 
 const server = http.createServer((req, res) => {
@@ -15405,11 +16637,10 @@ async function poll() {
         }
         for (const u of j.result || []) {
           offset = u.update_id + 1;
-          const kind = u.callback_query
-            ? `callback:${u.callback_query.data}`
-            : `msg:${(u.message?.text || '').slice(0, 40)}`;
-          console.log(`update ${u.update_id} ${kind}`);
-          try { await handleUpdate(u); } catch (e) { console.error('handle:', e.stack || e.message); }
+          const kind = u.callback_query ? 'callback' : u.message ? 'message' : 'other';
+          const id = Number.isSafeInteger(u.update_id) ? u.update_id : 'unknown';
+          console.log(`update ${id} ${kind}`);
+          try { await handleUpdate(u); } catch { console.error(`handle failed: update ${id} ${kind}`); }
         }
       } else {
         const is409 = j.error_code === 409;
@@ -15424,11 +16655,11 @@ async function poll() {
           await new Promise(r => setTimeout(r, waitMs));
           continue;
         }
-        console.error('getUpdates not ok:', JSON.stringify(j).slice(0, 160));
+        console.error('getUpdates not ok:', tgStatus(j));
         await new Promise(r => setTimeout(r, 1000));
       }
     } catch (e) {
-      console.error('poll:', e.message);
+      console.error('poll:', tgNetworkFailure(e));
       await new Promise(r => setTimeout(r, 2000));
     }
   }
@@ -15502,7 +16733,7 @@ function releaseInstanceLock() {
   lockHeld = false;
 }
 
-export { invalidateDlCache, dlCache, DL_CACHE_TTL_MS, dlEtagOf, COMMANDS, MENU_TEXT_RE, checkCommandTable, classifyNode, fetchTg as fetchTgEx, hydrateRaw as hydrateRawEx, forceFlushEx, netErrCode, isIdempotentTgMethod, healthPayload as healthPayloadEx, persistLazy as persistLazyEx, flushDb as flushDbEx, dbStats, parseNodes as parseNodesEx, uriFromNode as uriFromNodeEx, fetchUrisForSub as fetchUrisForSubEx, dropSub as dropSubEx, addSingleNodes as addSingleNodesEx, bundleOf as bundleOfEx, persist as persistEx, isFakeUri as isFakeUriEx, uriKey as uriKeyEx, flowRewriteName, dedupeClashProxies, clashItems, parseClashProxyList, yamlLineKV, yamlFlowMap, decodeYamlScalar, addSub, persist, setSubs, speedCache, subsOf, trashOf, applyExcludes, applyExcludesToClashText, collectEntryNodes, liveNodeCount, cnSubmit, cnShowResult, cnExportAlive, cnResultFor, cnSaveResult, cnAliveEntries, cnPollResults, cnBuildJob, cnResultToSpeed, cnAvailable, cnConsumerOnline, parseFlowInput, parseExpireInput, parseSizeToGb, parseJsonMeta, parseJsonConfig, importLocal, listParts, MANUAL_UNLIMITED, MANUAL_NEVER, effTotal, effUsed, effExpire, effUnlimited, effExpireNever, manualBadge, expireText, flowText, subStats as subStatsFn, detectStrictProtocols, PROTO_CLIENTS, isEmptyProxyConfig, sanitizePrivateTypes, CLASH_TARGETS, PROXY_SECTION_TARGETS, formatResponseMeta, bodyToUris, TARGETS, TARGET_KEYS, FORMAT_GROUPS, formatsText, upstreamText, adPanelText, adRuleUrl, injectAdRules, adModeOf, setAdMode, injectAntiAd, antiAdRuleUrl, antiAdSupported, ANTIAD_FILES, ghCdn, parseNodeLines, completeProxyConfig, isClashBody, clashProxyNames, completeClashConfig, INVIS, isBetterTitle, parseTitleFromDisposition, flowLine, normSubUrl, handleCallback, handleMessage, handleDocument, handleUpdate, DB, httpRequest, bindCode, resolveCode, dlLink, renderPickPage, parseNodes, fetchFlow, mergeFlowMetadata, refreshFlowEntry, autoFlowRefresh, rawNodeFallback, buildFromSourceNodes, legacyProxyLinesFromNodes, singboxOutboundFromNode, isInvalid, renderInfoPage, renderNodeFragment, pageShell, INFO_CSS, parseTitleHeader, subTitle, regionOf, nodeChips, normTls, REGION_FLAG, listHead, listPayload, listPages, soonText, subStatus, bar, daysLeft, consolidateSmall, SMALL_LIMIT, BUNDLE_TITLE, bundleOf, countNodes, subHealth, placeholderInfo, isFakeUri, pruneBundleFakeNodes, autoHealthCheck, helpText, menuText, speedTestEntry, runSpeedFlow, speedReportPayload, exportAliveSub, cleanDeadBundle, deleteDeadNodes, deleteDeadConfirm, speedDeadList, extractProxiesSection, splitProxyEntries, renameProxyEntry, mihomoAvailable, speedResultOf, persistSpeedResult, listPagePayload, refreshConfirmPayload, healthGroups, failedDetailText, healthStatsLine, healthPanelPayload, deletableGroups, presentExitProbe, exitProbeCalc, exitProbeMessages, exitProbeWebMessage, probePageHtml, rememberProbePage, exitProbeRichHtml, sendProbeRich, healthBadge, padCell, filterPanelPayload, mapPool, bundlePanelText, speedPickerText, MAIN_KEYBOARD, normTarget, deepLink, routePanelText, injectRouteRules, routeModeOf, setRouteMode, routeRuleUrl, routeUpstreamUrl, routeSupported, ROUTE_GROUPS, ROUTE_ORDER, ROUTE_PROXY, ROUTE_GROUP_NAMES, routeInjectClash, routeInjectSingbox, routeInjectLegacy, routeKindOf, completeSingboxConfig, groupByRegion, buildRegionGroups, REGION_CN, AI_BLOCKED_REGIONS, REGION_GROUP_MIN, guardPanelText, guardSubRequest, isKnownClientUa, ipLockOf, setIpLock, accessLogOf, logAccess, clientIp, rateLimited, CLIENT_UA_HINTS, RATE_MAX, anytlsModeOf, setAnytlsMode, filterAnytls, isAnytlsNode, clashYamlFromNodes, isAdmin, isApproved, authPanelText, authPanelMarkup, authGateText, authGateMarkup, authPendingList, authPendingOf, authApprovedList, handleAuthCallback, authStore, ADMIN_IDS, notifyAdmins, notifyUser, allowed, authNameOf, whoLine, liveSubNames, reconcileUserSubs, ensureEntryBacking, withListBack, nodeFilterKeywords, nameHitKw, uriHitKw, filterSubBundle, errorEvidenceKindOf, noticeSuffixOf, noticeLineOf,
+export { editMsg as editMsgEx, invalidateDlCache, dlCache, DL_CACHE_TTL_MS, dlEtagOf, COMMANDS, MENU_TEXT_RE, checkCommandTable, classifyNode, fetchTg as fetchTgEx, hydrateRaw as hydrateRawEx, forceFlushEx, netErrCode, isIdempotentTgMethod, healthPayload as healthPayloadEx, persistLazy as persistLazyEx, flushDb as flushDbEx, dbStats, parseNodes as parseNodesEx, uriFromNode as uriFromNodeEx, fetchUrisForSub as fetchUrisForSubEx, dropSub as dropSubEx, addSingleNodes as addSingleNodesEx, bundleOf as bundleOfEx, persist as persistEx, isFakeUri as isFakeUriEx, uriKey as uriKeyEx, flowRewriteName, dedupeClashProxies, clashItems, parseClashProxyList, yamlLineKV, yamlFlowMap, decodeYamlScalar, addSub, persist, setSubs, speedCache, subsOf, trashOf, applyExcludes, applyExcludesToClashText, collectEntryNodes, liveNodeCount, cnSubmit, cnShowResult, cnExportAlive, cnResultFor, cnSaveResult, cnAliveEntries, cnPollResults, cnBuildJob, cnResultToSpeed, cnAvailable, cnConsumerOnline, parseFlowInput, parseExpireInput, parseSizeToGb, parseJsonMeta, parseJsonConfig, importLocal, listParts, MANUAL_UNLIMITED, MANUAL_NEVER, effTotal, effUsed, effExpire, effUnlimited, effExpireNever, manualBadge, expireText, flowText, subStats as subStatsFn, detectStrictProtocols, PROTO_CLIENTS, isEmptyProxyConfig, sanitizePrivateTypes, CLASH_TARGETS, PROXY_SECTION_TARGETS, formatResponseMeta, bodyToUris, TARGETS, TARGET_KEYS, FORMAT_GROUPS, formatsText, upstreamText, adPanelText, adRuleUrl, injectAdRules, adModeOf, setAdMode, injectAntiAd, antiAdRuleUrl, antiAdSupported, ANTIAD_FILES, ghCdn, parseNodeLines, completeProxyConfig, isClashBody, clashProxyNames, completeClashConfig, INVIS, isBetterTitle, parseTitleFromDisposition, flowLine, normSubUrl, handleCallback, handleMessage, handleDocument, handleUpdate, DB, httpRequest, bindCode, resolveCode, dlLink, renderPickPage, parseNodes, fetchFlow, mergeFlowMetadata, refreshFlowEntry, autoFlowRefresh, rawNodeFallback, buildFromSourceNodes, legacyProxyLinesFromNodes, singboxOutboundFromNode, isInvalid, renderInfoPage, renderNodeFragment, pageShell, INFO_CSS, parseTitleHeader, subTitle, regionOf, nodeChips, normTls, REGION_FLAG, listHead, listPayload, listPages, soonText, subStatus, bar, daysLeft, consolidateSmall, SMALL_LIMIT, BUNDLE_TITLE, bundleOf, countNodes, subHealth, placeholderInfo, isFakeUri, pruneBundleFakeNodes, autoHealthCheck, helpText, menuText, speedTestEntry, runSpeedFlow, speedReportPayload, exportAliveSub, cleanDeadBundle, deleteDeadNodes, deleteDeadConfirm, speedDeadList, extractProxiesSection, splitProxyEntries, renameProxyEntry, mihomoAvailable, speedResultOf, persistSpeedResult, listPagePayload, refreshConfirmPayload, healthGroups, failedDetailText, healthStatsLine, healthPanelPayload, deletableGroups, presentExitProbe, exitProbeCalc, exitProbeMessages, exitProbeWebMessage, probePageHtml, rememberProbePage, exitProbeRichHtml, sendProbeRich, healthBadge, padCell, filterPanelPayload, mapPool, bundlePanelText, speedPickerText, MAIN_KEYBOARD, normTarget, deepLink, routePanelText, injectRouteRules, routeModeOf, setRouteMode, routeRuleUrl, routeUpstreamUrl, routeSupported, ROUTE_GROUPS, ROUTE_ORDER, ROUTE_PROXY, ROUTE_GROUP_NAMES, routeInjectClash, routeInjectSingbox, routeInjectLegacy, routeKindOf, completeSingboxConfig, groupByRegion, buildRegionGroups, REGION_CN, AI_BLOCKED_REGIONS, REGION_GROUP_MIN, guardPanelText, guardSubRequest, isKnownClientUa, ipLockOf, setIpLock, accessLogOf, logAccess, clientIp, rateLimited, CLIENT_UA_HINTS, RATE_MAX, anytlsModeOf, setAnytlsMode, filterAnytls, isAnytlsNode, clashYamlFromNodes, isAdmin, isApproved, authPanelText, authPanelMarkup, authGateText, authGateMarkup, authPendingList, authPendingOf, authApprovedList, handleAuthCallback, authStore, ADMIN_IDS, notifyAdmins, notifyUser, allowed, authNameOf, whoLine, liveSubNames, reconcileUserSubs, ensureEntryBacking, withListBack, nodeFilterKeywords, nameHitKw, uriHitKw, filterSubBundle, errorEvidenceKindOf, noticeSuffixOf, noticeLineOf,
 validateSubscriptionUrl, changeSubUrlSync, tryChangeSubUrl, remoteRegPayload, restoreSubInStore };
 
 if (!process.env.BOT_TEST && !NO_START) {
@@ -15510,35 +16741,11 @@ if (!process.env.BOT_TEST && !NO_START) {
     if (!acquireInstanceLock()) process.exit(1);
     try {
       const me = await (await fetch(`${TG}/getMe`)).json();
-  if (me?.result?.username) BOT_USERNAME = me.result.username;
-      if (me.ok) {
-        console.log(`bot @${me.result.username} started`);
-        // 清理历史上被测试写进真实库的假数据（9xxx 段测试用户及其排除名单）。
-        {
-          const testUids = ['9001', '9301', '9701'];
-          let dirty = false;
-          for (const uid of testUids) if (DB.users[uid]) { delete DB.users[uid]; dirty = true; }
-          for (const k of Object.keys(DB.nodeExclude || {})) {
-            if (/^tg9\d{3}-/.test(k) || k.includes('test')) { delete DB.nodeExclude[k]; dirty = true; }
-          }
-          if (dirty) { persist(); console.log('cleaned test residue from db'); }
-        }
-      }
-      else { console.error('token invalid:', JSON.stringify(me).slice(0, 200)); process.exit(1); }
+      if (!me.ok) { console.error('token invalid:', tgStatus(me)); process.exit(1); }
+      if (me.result?.username) BOT_USERNAME = me.result.username;
+      console.log(`bot @${me.result.username} started`);
       try { normalizeCachedNodeCounts(); } catch (e) { console.error('normalize:', e.message); }
-    // 2026-10-29：升级后主动刷一次常驻键盘，否则老用户手机里一直是旧按钮文案
-    setTimeout(() => {
-      const ids = Object.keys(DB.users || {}).map(Number).filter((n) => Number.isFinite(n) && n > 0).slice(-200);
-      for (const uid of ids) {
-        tgCall('sendMessage', { chat_id: uid, text: KB_REFRESH_TEXT, reply_markup: MAIN_KEYBOARD, skipKbRefresh: true })
-          .then((r) => {
-            const msgId = r?.result?.message_id;
-            if (msgId) setTimeout(() => tgCall('deleteMessage', { chat_id: uid, message_id: msgId }).catch(() => {}), 4000);
-          })
-          .catch(() => {});
-      }
-    }, 4000);
-    } catch (e) { console.error('getMe:', e.message); process.exit(1); }
+    } catch (e) { console.error('getMe:', tgNetworkFailure(e)); process.exit(1); }
     // 注册 ☰ 命令菜单（Telegram 原生命令列表，输入 / 或点 ☰ 即可查看用法）
     checkCommandTable();
     await tgCall('setChatMenuButton', { menu_button: { type: 'commands' } });
@@ -15550,3 +16757,8 @@ if (!process.env.BOT_TEST && !NO_START) {
     poll();
   })();
 }
+export { subHealth as subHealthEx, healthBadge as healthBadgeEx, healthCleanupGroups as healthCleanupGroupsEx, healthCleanupNames as healthCleanupNamesEx, purgeSubs as purgeSubsEx, cleanupAskPayload as cleanupAskPayloadEx, healthCleanupDo as healthCleanupDoEx, healthPanelPayload as healthPanelPayloadEx, healthGroups as healthGroupsEx, applyAliveIgnore as applyAliveIgnoreEx, aliveIgnoreNames as aliveIgnoreNamesEx, probeNodesAlive as probeNodesAliveEx, subCachedNodes as subCachedNodesEx, setAliveProbe as setAliveProbeEx, collectEntryNodes as collectEntryNodesEx, bodyToUris as bodyToUrisEx, parseClashProxyList as parseClashProxyListEx, clashObjToNode as clashObjToNodeEx, dropUnreachable as dropUnreachableEx, guardedFetchText as guardedFetchTextEx, splitProxyEntries as splitProxyEntriesEx, extractProxiesSection as extractProxiesSectionEx, ssJson as ssJsonEx, applyExcludes as applyExcludesEx, assertFetchTarget as assertFetchTargetEx };
+
+export { sanitizeBundleNow, bundleUsableCount, parseVmessJson };
+
+export { restoreFromTrash as restoreFromTrashEx, providerShortOf as providerShortOfEx, warmProviders as warmProvidersEx, providerOfHost as providerOfHostEx, unifyNodeNames as unifyNodeNamesEx, renameUrisByPairs as renameUrisByPairsEx, unifyRegionKey as unifyRegionKeyEx, isUnifiedNodeName as isUnifiedNodeNameEx, looseProxyId as looseProxyIdEx, urlHostPathOf as urlHostPathOfEx, detailPayload as detailPayloadEx, flowCardText as flowCardTextEx, protoDistText as protoDistTextEx, siteUrlOfNodes as siteUrlOfNodesEx, statusLabelOf as statusLabelOfEx, gbFmt as gbFmtEx, dateTimeCST as dateTimeCSTEx, flowDotOf as flowDotOfEx, SITE_NODE_RX as SITE_NODE_RX_EX };
