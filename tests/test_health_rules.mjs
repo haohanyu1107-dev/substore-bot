@@ -1,15 +1,15 @@
 // SB-28 统一失效判定：每条规则一个断言（与 Python bot tests/test_health_rules.py 同一张表）
-process.env.BOT_TEST = '1';
-process.env.DB_FILE = '/tmp/health-rules-test-db.json';
-process.env.BOT_TOKEN = 'TEST-FAKE-TOKEN';
-process.env.ALLOWED_IDS = '8599860611';
-process.env.SUBSTORE_URL = 'http://127.0.0.1:18990';
 import fs from 'node:fs';
-
-fs.writeFileSync('/tmp/health-rules-test-db.json', JSON.stringify({ users: {}, shorts: {}, codes: {}, trash: [] }));
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+const dir = fs.mkdtempSync(path.join(tmpdir(), 'health-rules-'));
+process.on('exit', () => fs.rmSync(dir, {recursive:true,force:true}));
+Object.assign(process.env, { BOT_TEST:'1', BOT_NO_START:'1', DATA_DIR:dir, DB_FILE:path.join(dir,'db.json'), RAW_DIR:path.join(dir,'raw'),
+  BOT_TOKEN:'TEST-FAKE-TOKEN', ALLOWED_IDS:'8599860611', SUBSTORE_URL:'http://127.0.0.1:18990' });
+fs.writeFileSync(process.env.DB_FILE, JSON.stringify({ users: {}, shorts: {}, codes: {}, trash: [] }));
 globalThis.fetch = async () => ({ ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true, result: {} }), text: async () => '' });
 
-const m = await import(new URL('../src/bot.mjs', import.meta.url).pathname);
+const m = await import('../bot.mjs');
 
 let pass = 0;
 let fail = 0;
@@ -54,7 +54,7 @@ for (const [label, s] of [
   ['流量耗尽但没节点', okSub({ nodes: 0, total: 10 * GB, download: 11 * GB })],
 ]) ck(!del(s), label, JSON.stringify(H(s)));
 
-console.log('\n[2] 确认失效（进一键删除）');
+console.log('\n[2] 源站或套餐 hard（保留，待复核）');
 for (const [label, s] of [
   ['404 连续 3 次', bad({ status: 404, streak: 3 })],
   ['410 连续 3 次', bad({ status: 410, streak: 3 })],
@@ -65,7 +65,7 @@ for (const [label, s] of [
   ['流量耗尽且还有节点', okSub({ total: 10 * GB, download: 11 * GB })],
   ['过期 7 天', okSub({ expire: Math.floor((now - 7 * DAY - 60e3) / 1000) })],
   ['过期 30 天', okSub({ expire: Math.floor((now - 30 * DAY) / 1000) })],
-]) ck(del(s), label, JSON.stringify(H(s)));
+]) ck(H(s).hard === true && !del(s), label, JSON.stringify(H(s)));
 
 console.log('\n[3] 暂时失败（永远不删）');
 for (const [label, s] of [

@@ -59,7 +59,7 @@ const tmpBot = path.join(os.tmpdir(), `bot-panel-undo-${process.pid}.mjs`);
 fs.writeFileSync(tmpBot, fs.readFileSync(path.join(here, '..', 'bot.mjs'))); // copy→write：tmpfs 上 copy 出来的文件再 append 会 EACCES
 
 /// 2026-11-08：复制 bot.mjs 的相对 import 依赖，否则 ERR_MODULE_NOT_FOUND
-const BOT_DEPS = ['mini-api.mjs', 'qr.mjs', 'compat_node.mjs'];
+const BOT_DEPS = ['mini-api.mjs', 'qr.mjs', 'compat_node.mjs', 'ai_probe.mjs'];
 for (const dep of BOT_DEPS) {
   const depSrc = path.join(here, '..', dep);
   const dst = path.join(os.tmpdir(), dep);

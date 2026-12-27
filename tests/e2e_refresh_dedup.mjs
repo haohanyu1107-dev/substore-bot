@@ -36,7 +36,7 @@ fs.writeFileSync('/tmp/e2e-rd-bundle-db.json', JSON.stringify({
   trash: [],
 }));
 
-const m = await import('/opt/substore-bot/bot.mjs');
+const m = await import('../bot.mjs');
 
 console.log('=== Step 1: 初始状态 ===');
 const b0 = m.bundleOf(cid);

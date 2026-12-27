@@ -22,8 +22,9 @@ t('1c 底部键盘含延迟测试', /'📶 延迟测试'/.test(src));
 t('1d 文字消息「延迟测试」可选订阅', /延迟测试|节点测速|测速/.test(src));
 
 console.log('[2] 延迟测试由本地 mihomo 内核直测（2026-10-30 架构）');
-t('2a runSpeedFlow 使用 speedTestEntry（本地内核直测）', /async function runSpeedFlow[\s\S]{0,1200}speedTestEntry/.test(src));
-t('2b runSpeedFlow 在缺内核时优雅提示', /async function runSpeedFlow[\s\S]{0,800}mihomoAvailable/.test(src));
+t('2a runSpeedFlow 接入手机队列 cnSubmit（本机网络实测）', /async function runSpeedFlow[\s\S]{0,1200}cnSubmit/.test(src));
+// 2026-11-29：默认路径是手机队列，量程要包住整段（含 VPS 兜底分支）
+t('2b runSpeedFlow 在缺内核时优雅提示', /async function runSpeedFlow[\s\S]{0,4000}mihomoAvailable/.test(src));
 
 console.log('[3] 实测结果 → 报告适配');
 const res = {

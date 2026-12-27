@@ -26,8 +26,13 @@ globalThis.fetch = async (url, init) => {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const srcBot = path.join(here, '..', 'bot.mjs');
-const tmpBot = path.join(os.tmpdir(), `bot-bundle-dedupe-${process.pid}.mjs`);
-const tmpDb = path.join(os.tmpdir(), `bot-bundle-dedupe-db-${process.pid}.json`);
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-dedupe-'));
+const tmpBot = path.join(tmpDir, 'bot.mjs');
+const tmpDb = path.join(tmpDir, 'db.json');
+for (const dep of ['qr.mjs', 'compat_node.mjs', 'mini-api.mjs', 'ai_probe.mjs']) {
+  fs.copyFileSync(path.join(here, '..', dep), path.join(tmpDir, dep));
+}
+process.on('exit', () => fs.rmSync(tmpDir, {recursive:true, force:true}));
 
 fs.writeFileSync(tmpBot, fs.readFileSync(srcBot, 'utf8') + '\nexport { addSingleNodes, dedupeAggregateJson, dedupeAggregateUris, uriKey };\n'); // 一次写出，避免 tmpfs 上 copy/append 的 EACCES
 fs.writeFileSync(tmpDb, JSON.stringify({ users: {}, shorts: {}, codes: {}, index: {} }));

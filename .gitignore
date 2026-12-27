@@ -12,3 +12,8 @@ node_modules/
 .substore-bot.lock
 __pycache__/
 .test-tmp/
+
+# 一次性运维产物/脚本（2026-12-27）
+maintenance/
+mk_uris.mjs
+*.bak2-*

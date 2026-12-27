@@ -6,6 +6,8 @@ import path from 'node:path';
 // 生产模式（BOT_TEST 未设）下，受控抓取必须拒绝一切内网/回环/元数据目标。
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-prod-'));
 delete process.env.BOT_TEST;
+// Keep production URL validation, without starting HTTP, Telegram or a real instance lock.
+process.env.BOT_NO_START = '1';
 delete process.env.FETCH_HOST_ALLOW;
 process.env.BOT_TOKEN = 'TEST-NO-SEND';
 process.env.DB_FILE = path.join(folder, 'test.json');

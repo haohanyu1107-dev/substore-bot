@@ -19,7 +19,7 @@ const SRC = new URL('../bot.mjs', import.meta.url).pathname;
 const TMP = '/tmp/bot-reality-' + process.pid + '.mjs';
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8') + '\nexport { realityKeys, isRealityNode, egernYamlFromNodes, uriFromNode };\n'); // 一次写出，避免 tmpfs 上 copy/append 的 EACCES
 // bot.mjs 在 /tmp 下运行，必须能解析它的本地依赖
-for (const dep of ['compat_node.mjs', 'qr.mjs']) {
+for (const dep of ['compat_node.mjs', 'qr.mjs', 'ai_probe.mjs']) {
   fs.writeFileSync('/tmp/' + dep, fs.readFileSync(new URL('../' + dep, import.meta.url).pathname, 'utf8'));
 }
 const m = await import(TMP);

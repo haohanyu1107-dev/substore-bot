@@ -10,7 +10,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-safety-'));
 const src = new URL('../bot.mjs', import.meta.url).pathname;
 const modulePath = path.join(dir, 'bot.mjs');
 /// 2026-11-08：复制 bot.mjs 的相对 import 依赖，否则 ERR_MODULE_NOT_FOUND（历史遗留缺陷）
-const BOT_DEPS = ['mini-api.mjs', 'qr.mjs', 'compat_node.mjs'];
+const BOT_DEPS = ['mini-api.mjs', 'qr.mjs', 'compat_node.mjs', 'ai_probe.mjs'];
 for (const dep of BOT_DEPS) {
   const depSrc = new URL('../' + dep, import.meta.url).pathname;
   if (fs.existsSync(depSrc)) fs.writeFileSync(path.join(dir, dep), fs.readFileSync(depSrc));

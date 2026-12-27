@@ -241,6 +241,7 @@ import * as COMPAT from './compat_node.mjs';
 import path from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
+import * as AI from './ai_probe.mjs';
 const DB_FILE = process.env.DB_FILE || new URL('./bot-data.json', import.meta.url).pathname;
 let DB = { users: {}, shorts: {} };
 try {
@@ -2666,7 +2667,7 @@ async function importLocal(cid, content, titleHint) {
     lines.push(`⏰ 到期: ${date(flow.expire)}${d >= 0 ? `（剩 ${d} 天）` : '（已过期）'}`);
   }
   if (!regOk) lines.push('⚠️ Sub-Store 注册失败，转换链接暂不可用');
-  lines.push('', `🎯 选格式页`, `${esc(codeLink(item.code))}`);
+  lines.push('', `🎯 选格式页`, `<code>${esc(codeLink(item.code))}</code>`);
   return { text: lines.join('\n'), list };
 }
 
@@ -4189,10 +4190,23 @@ function bundleListText(cid) {
   const body = rows.length ? rows.join('\n') : '（节点格式未能识别，可用 /delnode 编号 清理）';
   const usable = bundleUsableCount(parsed);
   const badN = Math.max(0, b.nodes.length - usable);
+  const chips = bundleRegionChips(parsed);
   return {
     parse_mode: 'HTML', disable_web_page_preview: true,
-    text: `📦 <b>${BUNDLE_TITLE}</b> · ${b.nodes.length} 个节点${badN ? `（可测 ${usable} · ${badN} 条坏链接/公告）` : ''}\n\n${body}\n\n<i>/delnode &lt;编号&gt; 移除单个 · /del 编号 删除整个合集</i>`,
+    text: `📦 <b>${BUNDLE_TITLE}</b> · ${b.nodes.length} 个节点${badN ? `（可测 ${usable} · ${badN} 条坏链接/公告）` : ''}${chips ? `\n🌏 ${chips}` : ''}\n\n${body}\n\n<i>/delnode &lt;编号&gt; 移除单个 · /del 编号 删除整个合集</i>`,
   };
+}
+
+// 2026-12-27：地区分布小标签（🇭🇰14 🇯🇵13 …，取前 8 个地区）—— 合集面板 / 节点清单共用
+function bundleRegionChips(parsed) {
+  const dist = {};
+  for (const n of parsed || []) {
+    const r = n.region || regionOf(n.name);
+    const k = r.key || 'other';
+    dist[k] = (dist[k] || 0) + 1;
+  }
+  return Object.entries(dist).sort((a, b) => b[1] - a[1]).slice(0, 8)
+    .map(([k, v]) => `${REGION_FLAG[k] || '🌐'}${v}`).join(' ');
 }
 
 // 📦 单节点合集面板（底部键盘「🧩 单节点合集」入口）
@@ -4222,15 +4236,8 @@ function bundlePanelText(cid) {
   const countLine = badN
     ? `🔢 <b>${usable}</b> 个可测节点\n<i>合集共 ${b.nodes.length} 条 · ${badN} 条坏链接/公告无法转成代理</i>`
     : `🔢 <b>${b.nodes.length}</b> 个节点`;
-  // 地区分布统计
-  const dist = {};
-  for (const n of parsed) {
-    const r = n.region || regionOf(n.name);
-    const k = r.key || 'other';
-    dist[k] = (dist[k] || 0) + 1;
-  }
-  const chips = Object.entries(dist).sort((a, b) => b[1] - a[1]).slice(0, 8)
-    .map(([k, v]) => `${REGION_FLAG[k] || '🌐'}${v}`).join(' ');
+  // 地区分布统计（2026-12-27 抽出 bundleRegionChips 与节点清单共用）
+  const chips = bundleRegionChips(parsed);
   const preview = parsed.slice(0, 6).map(n => {
     const r = n.region || regionOf(n.name);
     return `${r.flag || '🌐'} ${esc(short(nodeLabel(n), 24))}`;
@@ -4244,7 +4251,7 @@ function bundlePanelText(cid) {
       '',
       `<blockquote>${countLine}\n${chips ? `🌏 ${chips}\n` : ''}${preview}${parsed.length > 6 ? `\n<i>…另有 ${parsed.length - 6} 个</i>` : ''}</blockquote>`,
       '',
-      page ? `🎯 选格式页\n${esc(page)}` : '',
+      page ? `🎯 选格式页\n<code>${esc(page)}</code>` : '',
     ].filter(Boolean).join('\n'),
     reply_markup: { inline_keyboard: [
       [{ text: '📋 节点清单', callback_data: 'lf:list:nodes' }, { text: '🔗 取链接', callback_data: `link:${b.code || ''}` }],
@@ -4686,7 +4693,12 @@ async function rawClashFallback(entry) {
   try {
     const info = await ssJson(`/api/sub/${encodeURIComponent(entry.name)}`);
     const srcUrl = info?.data?.url;
-    if (!srcUrl) return null;
+    if (!srcUrl) {
+      // local-import subscription: content lives in data.content (raw clash yaml)
+      const localBody = String(info?.data?.content ?? info?.content ?? "");
+      if (/^\s*proxies\s*:/m.test(localBody)) return sanitizePrivateTypes(localBody);
+      return null;
+    }
     const srcUa = info?.data?.ua || SUB_UA;
     const _got = await guardedFetchText(srcUrl, {
       headers: { 'user-agent': srcUa },
@@ -9182,6 +9194,14 @@ function renderMsgPage(title, msg) {
   return pageShell(title, `<h1>${esc(title)}</h1><div class="meta">${esc(msg)}</div>`);
 }
 
+// /ai 的用法提示（与 subs-bot 的 cmd_api_test 提示同一口径）
+function aiUsagePayload() {
+  return {
+    parse_mode: 'HTML', disable_web_page_preview: true,
+    text: '🧪 <b>AI API 批量测试</b>\n请发送要测试的 API 地址和 Key，每行一组：\n<code>地址|Key</code>\n\n也支持直接粘贴 .env、JSON 或 curl 命令，会自动识别。',
+  };
+}
+
 // ────────── 排版 ──────────
 function helpText() {
   return {
@@ -9237,6 +9257,11 @@ function helpText() {
       '· 结果是一张图片表格（6 列·表头底色·单元格自动换行），点开可放大',
       '· 也能在订阅详情页或延迟测试报告里点「🔍 入口/出口」· 图下可切「📄 文本版」（可左右滑动/长按复制）',
       '· 探测过之后，配置里的节点国旗会用**真实出口国家**校正',
+      '',
+      '🧪 <b>AI API 识别</b>',
+      '/ai  识别 AI API 地址与 Key（也可直接粘贴，无需命令）',
+      '· 支持 地址|Key、.env、JSON、curl 片段，自动探测并回报可用模型',
+      '· 只发 AI 地址或只发 Key 也会提示怎么补',
       '',
       '⚙️ <b>管理</b>',
       '/r  刷新流量·到期·标题（不删除任何内容；403/429/超时保留旧值）',
@@ -9720,11 +9745,13 @@ function listParts(subs, cid) {
     if (never) meta.push('长期');
     else if (d != null) meta.push(d < 0 ? '已过期' : d <= 30 ? `剩${d}天` : date(exp));
     else if (f.expireHint) meta.push(`到期${f.expireHint}`);
+    else meta.push('长期有效'); // 2026-12-27 列表同口径：日期不显示就是长期有效
     const total = effTotal(s);
     if (unlimited) meta.push(used ? `已用${hum(used)}` : '不限量');
     else if (total) meta.push(`剩${humPair(Math.max(total - used, 0), total)[0]}`);
     else if (f.remainHint) meta.push(`剩${f.remainHint}`);
     else if (f.totalHint) meta.push(`共${f.totalHint}`);
+    else meta.push('不限量'); // 2026-12-27 列表同口径：流量不显示就是不限量
     if (!meta.length) meta.push('暂无信息');
     const l2 = `   ${meta.join(' · ')}`;
     let l3 = '';
@@ -9738,7 +9765,7 @@ function listParts(subs, cid) {
     } else if (f.remainHint || f.totalHint || f.expireHint) {
       l3 = `   <i>${used ? `已用 ${hum(used)} · ` : ''}数据取自订阅正文</i>`;
     } else {
-      l3 = `   <i>${used ? `已用 ${hum(used)} · ` : ''}源站未提供流量与到期</i>`;
+      l3 = `   <i>${used ? `已用 ${hum(used)} · ` : ''}源站未提供流量与到期 · 按不限量 / 长期有效</i>`;
     }
     return [l1, l2, l3].join('\n');
   });
@@ -9756,9 +9783,9 @@ function listRichHtml(subs, indices, cid, page, total) {
     const st = subStatus(s);
     const exp = effExpire(s);
     const d = (!effExpireNever(s) && exp) ? daysLeft(exp) : null;
-    const until = effExpireNever(s) ? '长期' : d != null ? (d < 0 ? '已过期' : d <= 30 ? `${d}天` : date(exp)) : (f.expireHint || '—');
+    const until = effExpireNever(s) ? '长期' : d != null ? (d < 0 ? '已过期' : d <= 30 ? `${d}天` : date(exp)) : (f.expireHint || '长期有效');
     const used = effUsed(s);
-    let remain = effUnlimited(s) ? (used ? `已用${hum(used)}` : '不限量') : '—';
+    let remain = effUnlimited(s) ? (used ? `已用${hum(used)}` : '不限量') : '不限量'; // 2026-12-27 列表同口径
     const t = effTotal(s);
     if (!effUnlimited(s) && t) remain = humPair(Math.max(t - used, 0), t)[0];
     else if (!effUnlimited(s) && f.remainHint) remain = f.remainHint;
@@ -9792,11 +9819,11 @@ async function listPagePayload(subs, cid, page = 1) {
     const f = s.flow || {};
     const st = subStatus(s);
     const badge = manualBadge(s);
-    const remain = effUnlimited(s) ? '不限量' : effTotal(s) ? humPair(Math.max(effTotal(s) - effUsed(s), 0), effTotal(s))[0] : (f.remainHint || f.totalHint || '? GB');
+    const remain = effUnlimited(s) ? '不限量' : effTotal(s) ? humPair(Math.max(effTotal(s) - effUsed(s), 0), effTotal(s))[0] : (f.remainHint || f.totalHint || '不限量');
     const exp = effExpire(s);
     const never = effExpireNever(s);
     const d = !never && exp ? daysLeft(exp) : null;
-    const days = never ? '长期有效' : d == null ? (f.expireHint || '未知') : d < 0 ? '已过期' : d <= 30 ? `${d}天` : date(exp);
+    const days = never ? '长期有效' : d == null ? (f.expireHint || '长期有效') : d < 0 ? '已过期' : d <= 30 ? `${d}天` : date(exp);
     const name = short(subTitle(s), 22);
     const label = `${st.e}#${idx} ${badge}${name} [${remain}] ${days}`;
     return [{ text: label.slice(0, 64), callback_data: `detail:${s.code || bindCode('sub', cid, s)}` }];
@@ -10219,6 +10246,7 @@ const COMMANDS = [
   { cmd: 'speed',    desc: '📶 延迟测试',                      alias: ['延迟测试', '节点延迟测试'] },
   { cmd: 'token',    desc: '🔑 重置访问令牌',                  alias: ['重置令牌'] },
   { cmd: 'rule',     desc: '⚙️ 订阅筛选与分流规则',            alias: ['订阅筛选'] },
+  { cmd: 'ai',       desc: '🧪 识别 AI API 地址与 Key',         alias: ['ai测试', '识别ai', 'ai识别', 'ai接口测试', 'apikey识别', '人工智能'] },
   { cmd: 'help',     desc: '❓ 使用帮助',                      alias: ['帮助', '帮助菜单', '使用帮助'] },
 ];
 const CMD_ALIASES = COMMANDS.flatMap((c) => c.alias || []);
@@ -10356,6 +10384,21 @@ async function handleMessage(msg) {
     return send({ text: '✅ 面板入口已准备好', reply_markup: MAIN_KEYBOARD });
   }
   if (/^\/(help|begin)/i.test(text)) return send({ ...helpText(), reply_markup: MAIN_KEYBOARD });
+
+  // /ai —— AI API 地址 + Key 识别与测试（直接粘贴也会自动识别，见下方「AI 自动识别」）
+  if (/^\/ai(\s|$)/i.test(text)) {
+    const arg = text.replace(/^\/ai\s*/i, '').trim();
+    if (arg) {
+      const parsed = AI.parseAiInput(arg);
+      if (AI.hasAiSignal(parsed)) {
+        const results = parsed.pairs.length ? await AI.runAiProbe(parsed, guardedFetchText) : [];
+        if (await sendAiRich(cid, null, parsed, results, MAIN_KEYBOARD)) return;
+        const rep = AI.formatAiReport(parsed, results);
+        if (rep) return send({ parse_mode: 'HTML', disable_web_page_preview: true, text: rep.slice(0, 4000), reply_markup: MAIN_KEYBOARD });
+      }
+    }
+    return send(aiUsagePayload());
+  }
 
   if (/^\/(list|ls|my)(\s|$)/i.test(text)) {
     return send(await listPagePayload(subsOf(cid), cid, 1));
@@ -10723,7 +10766,7 @@ async function handleMessage(msg) {
         `<i>${esc(subsOf(cid).length)} 个订阅已合并 · ${esc(target)} 格式</i>`,
         '',
         `🎯 选格式页`,
-        `${esc(page)}`,
+        `<code>${esc(page)}</code>`,
         '',
         `📎 ${esc(target)} 直链`,
         `<blockquote><code>${esc(direct)}</code></blockquote>`,
@@ -10749,7 +10792,7 @@ async function handleMessage(msg) {
           `📤 <b>${esc(short(subTitle(sub)))}</b>`,
           '',
           `🎯 选格式页`,
-          `${esc(page)}`,
+          `<code>${esc(page)}</code>`,
           '',
           `<i>打开后可点任意格式一键复制 · 也可 /share ${sh[1]} Clash</i>`,
         ].join('\n'),
@@ -10765,7 +10808,7 @@ async function handleMessage(msg) {
         '',
         `<blockquote><code>${esc(direct)}</code></blockquote>`,
         '',
-        `全部格式：${esc(page)}`,
+        `全部格式：<code>${esc(page)}</code>`,
         '<i>长按复制后在客户端粘贴导入</i>',
       ].join('\n'),
     });
@@ -10873,7 +10916,7 @@ async function handleMessage(msg) {
     const code = await makeShort(url);
     // 裸域名 /s/ 归 subs-bot(8787)，通用短链仍走 PUBLIC_BASE；SHORT_BASE 只承载 /g 与 /d
     const link = `${PUBLIC_BASE}/s/${code}`;
-    return send({ parse_mode: 'HTML', disable_web_page_preview: true, text: `<b>短链已生成</b>\n<code>${esc(link)}</code>\n\n访问即跳转:\n${esc(url)}` });
+    return send({ parse_mode: 'HTML', disable_web_page_preview: true, text: `<b>短链已生成</b>\n<code>${esc(link)}</code>\n\n访问即跳转:\n<code>${esc(url)}</code>` });
   }
   // 兼容 /k /s 短命令
   if (/^\/(k|s)(\s|$)/i.test(text)) {
@@ -10974,6 +11017,28 @@ ${listHead(subs, cid)}` });
   // ⚡ 节点测速：列出当前页订阅供选择（只针对选定订阅测速）
   if (/^(延迟测试|节点测速|延迟测试)$/.test(tnorm)) return send(speedPickerText(cid));
   if (/^(帮助|帮助菜单|使用帮助)$/.test(tnorm)) return send({ ...helpText(), reply_markup: MAIN_KEYBOARD });
+  // 🧪 AI API 识别：中文快捷入口与 /ai 同一提示
+  if (/^(ai测试|识别ai|ai识别|ai接口测试|apikey识别|人工智能)$/i.test(tnorm)) return send(aiUsagePayload());
+
+  // ── AI API 地址 + Key 自动识别（2026-12-26）────────────────────────────
+  // 必须放在节点/订阅解析之前：否则「https://api.deepseek.com/v1|sk-…」会被 pickUrls
+  // 当成订阅链接去拉取。没有任何 AI 信号时返回 null，原逻辑继续。
+  {
+    const _aiParsed = AI.parseAiInput(text);
+    if (AI.hasAiSignal(_aiParsed)) {
+      let _aiMid = null;
+      if (_aiParsed.pairs.length) {
+        const _aiMsg = await send({ parse_mode: 'HTML', text: '🧪 识别到 AI API 凭据，正在测试…' });
+        _aiMid = _aiMsg?.result?.message_id ?? null;
+      }
+      const _aiResults = _aiParsed.pairs.length ? await AI.runAiProbe(_aiParsed, guardedFetchText) : [];
+      if (await sendAiRich(cid, _aiMid, _aiParsed, _aiResults, MAIN_KEYBOARD)) return;
+      const _aiReport = AI.formatAiReport(_aiParsed, _aiResults);
+      if (_aiReport) {
+        return send({ parse_mode: 'HTML', disable_web_page_preview: true, text: _aiReport.slice(0, 4000), reply_markup: MAIN_KEYBOARD });
+      }
+    }
+  }
 
   // 粘贴节点链接 → 并入单节点合集；粘贴订阅正文(base64/YAML) → 独立本地订阅
   if (looksLikeNodes(text) || looksLikeB64Sub(text) || looksLikeConfigText(text)) {
@@ -11177,6 +11242,19 @@ async function handleDocument(msg, env) {
     if (!fp) return tgCall('sendMessage', { chat_id: cid, text: '文件下载失败，请重试。' });
     const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fp}`, { signal: AbortSignal.timeout(20000) });
     const buf = await r.text();
+    // 上传的 .env / JSON / txt 里如果是 AI API 地址 + Key，先走 AI 识别与探测
+    const _aiParsed = AI.parseAiInput(buf);
+    if (AI.hasAiSignal(_aiParsed)) {
+      const _aiResults = _aiParsed.pairs.length ? await AI.runAiProbe(_aiParsed, guardedFetchText) : [];
+      if (await sendAiRich(cid, null, _aiParsed, _aiResults, MAIN_KEYBOARD)) return;
+      const aiRep = AI.formatAiReport(_aiParsed, _aiResults);
+      if (aiRep) {
+        return tgCall('sendMessage', {
+          chat_id: cid, parse_mode: 'HTML', disable_web_page_preview: true,
+          text: aiRep.slice(0, 4000), reply_markup: MAIN_KEYBOARD,
+        });
+      }
+    }
     const { text: head, list } = await importLocal(cid, buf, fname.replace(/\.[a-z0-9]+$/i, ''));
     const payload = await listPagePayload(list, cid, 1);
     return tgCall('sendMessage', {
@@ -11686,7 +11764,7 @@ async function cbListAction(q, cid, mid, op, rest) {
             `<i>${subsOf(cid).length} 个订阅已合并 · 已自动去重</i>`,
             '',
             `🎯 选格式页`,
-            `${esc(page)}`,
+            `<code>${esc(page)}</code>`,
             '',
             `📎 Clash 直链`,
             `<blockquote><code>${esc(direct)}</code></blockquote>`,
@@ -11866,10 +11944,12 @@ async function cbListAction(q, cid, mid, op, rest) {
           const chips = [String(n.type || '?').toLowerCase(), n.tls, n.net].filter(Boolean).join(' · ');
           return `${r.flag || '🌐'} <b>${n.idx}.</b> ${esc(short(nodeLabel(n), 20))}\n     <code>${esc(n.server || '?')}${n.port ? ':' + n.port : ''}</code> · <i>${esc(chips)}</i>`;
         });
+        const chipsN = bundleRegionChips(parsed);
         return editMsg(cid, mid, {
           parse_mode: 'HTML', disable_web_page_preview: true,
           text: [
             `📋 <b>${BUNDLE_TITLE}</b> · ${parsed.length} 个节点${badN ? `（可测 ${usable} · ${badN} 条坏链接/公告）` : ''}`,
+            ...(chipsN ? [`🌏 ${chipsN}`] : []),
             '',
             `<blockquote>${rows.join('\n')}${parsed.length > 20 ? `\n<i>…另有 ${parsed.length - 20} 个</i>` : ''}</blockquote>`,
           ].join('\n'),
@@ -12188,6 +12268,19 @@ function protoDistText(nodes) {
     .map(([k, v]) => `${PROTO_LABEL[k] || k.toUpperCase()}×${v}`)
     .join(' · ');
 }
+// 国家/地区分布：🇩🇪54 🇯🇵38 …（数量降序，取前 8 个地区）—— 2026-12-27 详情卡「国家分布」行
+// 口径与合集面板 bundleRegionChips 一致（regionOf：占位/公告名返回 key='' 不计入）
+function regionDistText(nodes) {
+  const cnt = new Map();
+  for (const n of nodes || []) {
+    const r = regionOf(n?.name || '');
+    if (!r.key) continue;
+    cnt.set(r.key, (cnt.get(r.key) || 0) + 1);
+  }
+  if (!cnt.size) return '';
+  return [...cnt.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, 8)
+    .map(([k, v]) => `${REGION_FLAG[k] || '🌐'}${v}`).join(' ');
+}
 // 订阅正文里的「永久官网: https://…」占位节点 → 官网地址
 const SITE_NODE_RX = /(?:永久官网|官网地址|官网|发布页|website)\s*[:：]?\s*(https?:\/\/[^\s,，;；)）\]】]+)/i;
 function siteUrlOfNodes(nodes) {
@@ -12268,6 +12361,11 @@ async function detailPayload(cid, entry) {
 
   // ── 订阅链接 ──
   const sourceSubs = entrySubs(cid, entry);
+  // 2026-12-27: 本地导入订阅没有原链接, 详情卡片只有 <i>本地导入</i>, TG 里不可复制。
+  // 补一条本条入口短链 <code>...</code>, TG 里可长按复制/点击打开。
+  const shortLinkLine = entry.code
+    ? `短链: <code>${esc(`${PUBLIC_BASE}/s/${entry.code}`)}</code>`
+    : "";
   if (entry.kind === 'agg') {
     lines.push(`订阅链接 (${sourceSubs.length} 个):`);
     if (sourceSubs.length) {
@@ -12282,6 +12380,7 @@ async function detailPayload(cid, entry) {
   } else {
     lines.push(`订阅链接: ${subObj?.url ? `<code>${esc(subObj.url)}</code>` : '<i>本地导入</i>'}`);
   }
+  if (shortLinkLine) lines.push(shortLinkLine);
 
   // ── 流量 / 到期 / 协议分布 / 更新时间：整块引用卡片 ──
   const fl = [];
@@ -12296,13 +12395,15 @@ async function detailPayload(cid, entry) {
     fl.push(`使用进度: [${bar(pct)}] ${pct}%`);
     fl.push(`剩余可用: ${gbFmt(left)}`);
   } else if (used) {
-    fl.push(`流量详情: 已用 ${gbFmt(used)}`);
-    fl.push('使用进度: <i>未知（源站未返回总量）</i>');
-    fl.push('剩余可用: <i>未知 · 可点下方「✍️ 设置流量」手动填</i>');
+    // 2026-12-27 用户口径：流量不显示（源站没给总量）就是不限量
+    fl.push(`流量详情: ${gbFmt(used)} / 不限量`);
+    fl.push('使用进度: ♾ 不限量（机场未设流量上限）');
+    fl.push('剩余可用: 不限量');
   } else {
-    fl.push('流量详情: <i>未知</i>');
-    fl.push('使用进度: <i>未知</i>');
-    fl.push('剩余可用: <i>未知 · 可点下方「✍️ 设置流量」手动填</i>');
+    // 2026-12-27 用户口径：流量不显示就是不限量
+    fl.push('流量详情: 0.00 GB / 不限量');
+    fl.push('使用进度: ♾ 不限量（机场未设流量上限）');
+    fl.push('剩余可用: 不限量');
   }
 
   if (never) {
@@ -12320,12 +12421,15 @@ async function detailPayload(cid, entry) {
     fl.push('过期时间: 长期有效');
     fl.push('剩余时间: 长期有效');
   } else {
-    fl.push('过期时间: <i>未知（源站未提供）</i>');
-    fl.push('剩余时间: <i>未知 · 可点下方「📅 设置到期」手动填</i>');
+    // 2026-12-27 用户口径：日期不显示就是长期有效
+    fl.push('过期时间: 长期有效');
+    fl.push('剩余时间: 长期有效');
   }
 
   const protoTxt = protoDistText(allNodes);
   if (protoTxt) fl.push(`协议分布: ${esc(protoTxt)}`);
+  const regionTxt = regionDistText(allNodes);
+  if (regionTxt) fl.push(`国家分布: 🌏 ${esc(regionTxt)}`);
   const updTs = Number(f.checkedAt || f.lastOkAt || subObj?.ts || 0);
   if (updTs) fl.push(`更新时间: ${dateTimeCST(updTs)}`);
 
@@ -15923,6 +16027,29 @@ async function sendProbeRich(cid, mid, entry, data, opts = {}) {
   return true;
 }
 
+// AI 探测结果 → Rich Message 原生表格；失败返回 false，调用方回退文字报告。
+async function sendAiRich(cid, mid, parsed, results, reply_markup) {
+  let html = '';
+  try {
+    html = AI.buildAiRichHtml(parsed, results);
+  } catch (e) {
+    console.error('ai rich table build failed:', e?.message || e);
+  }
+  if (!html) return false;
+  const rich_message = { html, skip_entity_detection: true };
+  let r = null;
+  if (mid) r = await tgCall('editMessageText', { chat_id: cid, message_id: mid, rich_message, reply_markup }).catch(() => null);
+  if (!r || r.ok === false) {
+    r = await tgCall('sendRichMessage', { chat_id: cid, rich_message, reply_markup }).catch(() => null);
+    if (r && r.ok !== false && mid) await tgCall('deleteMessage', { chat_id: cid, message_id: mid }).catch(() => {});
+  }
+  if (!r || r.ok === false) {
+    console.error('ai sendRichMessage failed:', tgStatus(r));
+    return false;
+  }
+  return true;
+}
+
 async function presentExitProbe(cid, mid, entry, data, opts = {}) {
   // 首选：Rich Message 原生表格，直接显示在对话框里，表格本身可左右滑动
   if (await sendProbeRich(cid, mid, entry, data, opts)) return true;
@@ -16130,7 +16257,7 @@ async function exportAliveSub(cid, entry) {
       `<i>${c.ok.length} 个节点已保存为独立订阅</i>`,
       '',
       `🎯 选格式页`,
-      `${esc(codeLink(code))}`,
+      `<code>${esc(codeLink(code))}</code>`,
       `📎 Clash 直链`,
       `<code>${esc(CLIENT_BASE)}/d/${code}/Clash</code>`,
       '',
@@ -16181,7 +16308,7 @@ async function cnExportAlive(cid, entry) {
       `<i>${hit.length} 个「手机网络实测能通」的节点已保存为独立订阅</i>`,
       '',
       `🎯 选格式页`,
-      `${esc(codeLink(code))}`,
+      `<code>${esc(codeLink(code))}</code>`,
       `📎 Clash 直链`,
       `<code>${esc(CLIENT_BASE)}/d/${code}/Clash</code>`,
       '',

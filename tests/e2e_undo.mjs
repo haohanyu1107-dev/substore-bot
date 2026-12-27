@@ -30,7 +30,7 @@ fs.writeFileSync('/tmp/e2e-undo-db.json', JSON.stringify({
   trash: [],
 }));
 
-const m = await import('/opt/substore-bot/bot.mjs');
+const m = await import('../bot.mjs');
 
 console.log('=== Step 1: 初始状态 ===');
 console.log('  订阅数:', m.DB.users[cid].length, '| 回收站:', (m.DB.trash || []).length);

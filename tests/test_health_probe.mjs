@@ -12,7 +12,7 @@ const modulePath = path.join(dir, 'bot.mjs');
 // 2026-11-08：bot.mjs 里有 import { ... } from './qr.mjs'。
 // 测试把 bot.mjs 复制到临时目录后，相对路径就断了 -> ERR_MODULE_NOT_FOUND。
 // 把依赖一起复制过去即可（历史遗留缺陷，测试一直没跑通）。
-const BOT_DEPS = ['mini-api.mjs', 'qr.mjs', 'compat_node.mjs'];
+const BOT_DEPS = ['mini-api.mjs', 'qr.mjs', 'compat_node.mjs', 'ai_probe.mjs'];
 for (const dep of BOT_DEPS) {
   const srcDep = fileURLToPath(new URL('../' + dep, import.meta.url));
   if (fs.existsSync(srcDep)) fs.writeFileSync(path.join(dir, dep), fs.readFileSync(srcDep));
@@ -21,6 +21,10 @@ for (const dep of BOT_DEPS) {
 fs.writeFileSync(modulePath, fs.readFileSync(src, 'utf8')
   + '\nexport { cellW, exitProbeReport, exitProbeFile, exitCache, flowFailBadge, isBannerNode, cnRegion, ipCell, probeImagePayload, probeImageAvailable };\n');
 process.env.BOT_TEST = '1';
+process.env.BOT_NO_START = '1';
+process.env.DATA_DIR = dir;
+process.env.RAW_DIR = path.join(dir, 'raw');
+process.on('exit', () => fs.rmSync(dir, {recursive:true,force:true}));
 process.env.BOT_TOKEN = 'TEST-NO-SEND';
 process.env.ALLOWED_IDS = '8599860611';
 process.env.SUBSTORE_URL = 'http://127.0.0.1:18990';
@@ -72,7 +76,10 @@ const g = m.healthGroups([
   mk({ ok: true, nodes: 3, raw: 'proxies: []', checkedAt: Date.now() }),
 ]);
 const line = m.healthStatsLine(g);
-check(/确认 1/.test(line), `统计行包含确认失效：${line}`);
+// 2026-12-05: 403 连败 3 次 + 7 天未成功也判确认失效（原阈值 10 次），
+// 这组样例的确认数从 1 变成 2，断言改为「有确认标记」且与分组 hard 数一致。
+check(/确认 [1-9]/.test(line), `统计行包含确认失效：${line}`);
+check(line.includes('确认 ' + g.failed.filter(x => x.hard).length), `统计行确认数与分组一致：${line}`);
 check(g.failed[0].hard === true, 'healthGroups 保留 hard 标记');
 
 // ── 3a. 列表统计分类 ──
@@ -214,13 +221,13 @@ console.log(`\n✅ 全部 ${passed} 项断言通过`);
 const drainedSub = mk({ ok: true, nodes: 46, bytes: 300000, total: 333578240000, upload: 13413287293, download: 328164911707, expire: Math.floor(Date.now() / 1000) + 86400 * 90, checkedAt: Date.now() });
 const hd = m.subHealth(drainedSub);
 check(hd.cat === 'exhausted', '耗尽订阅 → exhausted');
-check(hd.hard === true, '有节点的耗尽 → hard（可一键删）');
+check(hd.hard === true, '有节点的耗尽 → hard（套餐状态）');
 check(/余 0B/.test(hd.why) || /耗尽/.test(hd.why), `耗尽原因带余量：${hd.why}`);
 check(m.subStatus(drainedSub).e === '🚫', '列表灯：耗尽 🚫');
 const gd = m.healthGroups([drainedSub, mk({ err: 'HTTP 404', status: 404, failStreak: 3 }), mk({ ok: true, nodes: 3, bytes: 5000, raw: 'proxies: []', checkedAt: Date.now() })]);
-const dels = m.deletableGroups ? m.deletableGroups(gd) : [];
-check(dels.length === 2, `可删目标 = 确认失效 + 真耗尽（实际 ${dels.length}）`);
-check(dels.some((x) => x.s === drainedSub), '耗尽订阅在可删列表里');
+const dels = m.deletableGroups(gd);
+check(dels.length === 0, `hard 不是节点全死证据，批删目标应为 0（实际 ${dels.length}）`);
+check(gd.drained.some((x) => x.s === drainedSub && x.hard), '有节点且流量耗尽：保留源站诊断');
 const softDrained = mk({ ok: true, nodes: 0, bytes: 120, raw: 'proxies: []', total: 100, download: 100, checkedAt: Date.now() });
 const gd2 = m.healthGroups([softDrained]);
 check(m.subHealth(softDrained).hard !== true, '无节点的软耗尽不算 hard');
