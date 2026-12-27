@@ -1,0 +1,16 @@
+[Unit]
+Description=TG Sub Bot on Sub-Store engine
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/substore-bot
+EnvironmentFile=/opt/substore-bot/.env
+ExecStart=/usr/bin/node /opt/substore-bot/bot.mjs
+Restart=always
+RestartSec=3
+User=root
+
+[Install]
+WantedBy=multi-user.target

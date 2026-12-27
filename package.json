@@ -1,0 +1,28 @@
+{
+  "name": "substore-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Telegram 订阅管理机器人（Node.js 单文件 · Sub-Store 引擎 · 零依赖）",
+  "type": "module",
+  "main": "bot.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node bot.mjs",
+    "check": "node --check bot.mjs && node --check ai_probe.mjs && node --check compat_node.mjs && node --check mini-api.mjs && node --check qr.mjs",
+    "test": "node tests/run_all.mjs",
+    "test:ai": "node tests/test_ai_probe.mjs"
+  },
+  "keywords": [
+    "telegram-bot",
+    "subscription",
+    "sub-store",
+    "mihomo",
+    "clash",
+    "sing-box",
+    "v2ray",
+    "nodejs"
+  ],
+  "license": "MIT"
+}

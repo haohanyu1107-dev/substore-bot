@@ -1,19 +1,39 @@
-*.bak-*
-*.bak
-versions/
+# ---- secrets ----
+.env
+.env.*
+!.env.example
+
+# ---- runtime data ----
 bot-data.json
 bot-data.json.*
 raw/
+versions/
+.substore-bot.lock
+*.log
+alive_subs.json
+
+# ---- backups / snapshots ----
+*.bak
+*.bak-*
+*.bak2-*
+*.bak*.tgz
+*.snapshot-*
+bot.mjs.snapshot-*
+
+# ---- test / build temp ----
 tests/.test-tmp/
+.test-tmp/
 src/
 node_modules/
-*.log
-.env
-.substore-bot.lock
 __pycache__/
-.test-tmp/
 
-# 一次性运维产物/脚本（2026-12-27）
+# ---- dev-only / one-off artifacts ----
+tests.old/
+archive/
+canary/
 maintenance/
+batch_import.mjs
 mk_uris.mjs
-*.bak2-*
+graveyard-*.json
+all_subs_*.tsv
+ua_matrix*.out
